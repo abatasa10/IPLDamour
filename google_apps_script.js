@@ -120,6 +120,49 @@ function doPost(e) {
         .setMimeType(ContentService.MimeType.JSON);
     }
 
+    // FAST-PATH #2: Upload bukti bayar warga (simpan gambar ke folder Google Drive + update 1 baris Tagihan + 1 AuditLog)
+    if (contents.action === "uploadBukti" && contents.tagihan) {
+      var tagihanSheetUpload = ss.getSheetByName("Tagihan") || createTagihanSheet(ss);
+      var tagihanHeadersUpload = ["id", "periode", "bulan", "tahun", "rumahId", "blokNo", "pemilik", "kelompokIPL", "nominal", "jumlahDibayar", "potonganDeposit", "status", "tglBayar", "metode", "buktiTransfer", "rincianItems", "catatanKhusus"];
+      var itemUpload = contents.tagihan;
+
+      // Jika buktiTransfer berupa base64 data URL, simpan sebagai file di folder Google Drive
+      if (itemUpload.buktiTransfer && String(itemUpload.buktiTransfer).indexOf("data:image/") === 0) {
+        try {
+          var driveUrl = saveBuktiToDriveFolder(ss, itemUpload);
+          if (driveUrl) {
+            itemUpload.buktiTransfer = driveUrl;
+          }
+        } catch (driveErr) {
+          // Jika Drive gagal/belum diotorisasi dan base64 terlalu panjang untuk 1 sel Sheet, potong aman
+          if (String(itemUpload.buktiTransfer).length > 45000) {
+            itemUpload.buktiTransfer = "bukti: foto (ukuran terlalu besar)";
+          }
+        }
+      }
+
+      // Gunakan update/upsert in-place dengan proteksi status-forward-only (tidak bisa mundur dari Lunas)
+      upsertTagihanUploadInPlace(tagihanSheetUpload, itemUpload, tagihanHeadersUpload);
+
+      if (contents.auditLogEntry && contents.auditLogEntry.id) {
+        var auditSheetUpload = ss.getSheetByName("AuditLog") || createAuditLogSheet(ss);
+        appendRowWithHeaders(auditSheetUpload, contents.auditLogEntry, ["id", "timestamp", "actor", "action", "detail"]);
+      }
+
+      var kasComputedUpload = computeRingkasanKas(ss);
+      updateRingkasanKasSheet(ss.getSheetByName("RingkasanKas") || createRingkasanKasSheet(ss), kasComputedUpload);
+
+      result = {
+        status: "success",
+        action: "uploadBukti",
+        buktiUrl: itemUpload.buktiTransfer || "",
+        message: "Bukti pembayaran berhasil disimpan!",
+        ringkasanKas: kasComputedUpload
+      };
+      return ContentService.createTextOutput(JSON.stringify(result))
+        .setMimeType(ContentService.MimeType.JSON);
+    }
+
     function sheetOpts() {
       return { replaceAllowed: forceReplace, statusForwardOnly: !adminAction };
     }
@@ -235,6 +278,13 @@ function mergeRows(base, overlay) {
   var out = {};
   if (base && typeof base === "object") { for (var k in base) { if (base.hasOwnProperty(k)) out[k] = base[k]; } }
   if (overlay && typeof overlay === "object") { for (var k2 in overlay) { if (overlay.hasOwnProperty(k2)) out[k2] = overlay[k2]; } }
+  // Pertahankan URL Drive buktiTransfer jika overlay hanya berisi placeholder terpotong atau kosong
+  if (base && typeof base.buktiTransfer === "string" && base.buktiTransfer.indexOf("http") === 0) {
+    var incBukti = overlay ? String(overlay.buktiTransfer || "") : "";
+    if (!incBukti || incBukti === "-" || incBukti.indexOf("ukuran terlalu besar") !== -1) {
+      out.buktiTransfer = base.buktiTransfer;
+    }
+  }
   return out;
 }
 
@@ -476,6 +526,101 @@ function appendRowWithHeaders(sheet, rowObj, defaultHeaders) {
     return val;
   });
   sheet.appendRow(rowVals);
+}
+
+// Simpan gambar bukti transfer (Base64 data URL) ke 1 folder khusus di Google Drive
+function saveBuktiToDriveFolder(ss, tagihan) {
+  var dataUrl = String(tagihan.buktiTransfer || "");
+  var match = dataUrl.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/);
+  if (!match) return "";
+
+  var mimeType = match[1];
+  var base64Data = match[2];
+  var ext = mimeType.indexOf("png") !== -1 ? "png" : "jpg";
+  var safeBlok = String(tagihan.blokNo || "UNIT").replace(/[^a-zA-Z0-9_-]/g, "");
+  var safePeriode = String(tagihan.periode || tagihan.id || Date.now()).replace(/[^a-zA-Z0-9_-]/g, "");
+  var fileName = "Bukti_" + safeBlok + "_" + safePeriode + "_" + Date.now() + "." + ext;
+
+  var folderName = "IPL_DAMOUR_BUKTI_TRANSFER";
+  var folder = null;
+
+  // Cari di folder induk spreadsheet dulu jika ada, supaya rapi dalam 1 tempat
+  try {
+    var ssFile = DriveApp.getFileById(ss.getId());
+    var parents = ssFile.getParents();
+    if (parents.hasNext()) {
+      var parentFolder = parents.next();
+      var subFolders = parentFolder.getFoldersByName(folderName);
+      folder = subFolders.hasNext() ? subFolders.next() : parentFolder.createFolder(folderName);
+    }
+  } catch (e) {}
+
+  if (!folder) {
+    var rootFolders = DriveApp.getFoldersByName(folderName);
+    folder = rootFolders.hasNext() ? rootFolders.next() : DriveApp.createFolder(folderName);
+  }
+
+  var blob = Utilities.newBlob(Utilities.base64Decode(base64Data), mimeType, fileName);
+  var file = folder.createFile(blob);
+  file.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW);
+
+  // Endpoint thumbnail resmi Google Drive yang stabil untuk <img src> dan link preview
+  return "https://drive.google.com/thumbnail?id=" + file.getId() + "&sz=w1000";
+}
+
+// Update 1 baris tagihan saat warga upload bukti bayar (tetap hormati status-forward-only)
+function upsertTagihanUploadInPlace(sheet, item, defaultHeaders) {
+  if (!sheet || !item || !item.id) return;
+  var lastRow = sheet.getLastRow();
+  var lastCol = sheet.getLastColumn();
+  if (lastRow <= 1 || lastCol === 0) {
+    upsertRowsInPlace(sheet, [item], "id", defaultHeaders);
+    return;
+  }
+
+  var headers = sheet.getRange(1, 1, 1, lastCol).getValues()[0].map(function (h) {
+    return String(h || "").trim();
+  });
+  var keyColIdx = headers.indexOf("id");
+  if (keyColIdx === -1) {
+    upsertRowsInPlace(sheet, [item], "id", defaultHeaders);
+    return;
+  }
+
+  var key = keyOfRow(item, "id");
+  var keyValues = sheet.getRange(2, keyColIdx + 1, lastRow - 1, 1).getValues();
+  var existingRowNum = 0;
+  for (var i = 0; i < keyValues.length; i++) {
+    if (String(keyValues[i][0] || "").trim().toLowerCase() === key) {
+      existingRowNum = i + 2;
+      break;
+    }
+  }
+
+  if (existingRowNum > 0) {
+    var existingVals = sheet.getRange(existingRowNum, 1, 1, headers.length).getValues()[0];
+    var existingObj = {};
+    for (var c = 0; c < headers.length; c++) {
+      if (headers[c]) existingObj[headers[c]] = existingVals[c];
+    }
+    // PROTEKSI KAS: jika di Sheet sudah Lunas, jangan mundur ke Menunggu Verifikasi
+    if (statusRankTagihan(item.status) < statusRankTagihan(existingObj.status)) {
+      return;
+    }
+    var merged = mergeRows(existingObj, item);
+    if (isPaidishStatus(existingObj.status)) {
+      protectCashFields(merged, existingObj, item);
+    }
+    var updatedRow = headers.map(function (h) {
+      var val = merged[h];
+      if (val === undefined || val === null) return "";
+      if (typeof val === "object") return JSON.stringify(val);
+      return val;
+    });
+    sheet.getRange(existingRowNum, 1, 1, headers.length).setValues([updatedRow]);
+  } else {
+    upsertRowsInPlace(sheet, [item], "id", defaultHeaders);
+  }
 }
 
 function createRumahSheet(ss) {

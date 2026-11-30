@@ -2173,6 +2173,49 @@ async function syncVerifyTagihanFast(tagihan, extraTagihan = [], auditLogEntry =
   }
 }
 
+// Fast-path #2: kirim 1 tagihan + gambar bukti base64 untuk disimpan ke folder Google Drive & 1 baris Sheet
+async function syncUploadBuktiFast(tagihan, auditLogEntry = null, timeoutMs = 12000) {
+  const activeUrl = getGoogleSheetUrl();
+  if (!activeUrl) {
+    updateStorageBadge("offline", "Storage: Cache Lokal (Belum Set URL)");
+    return false;
+  }
+
+  if (autoSyncDebounceTimer) {
+    clearTimeout(autoSyncDebounceTimer);
+    autoSyncDebounceTimer = null;
+  }
+
+  updateStorageBadge("syncing", "Mengunggah bukti bayar...");
+  const payload = {
+    action: "uploadBukti",
+    tagihan: { ...tagihan },
+    auditLogEntry: auditLogEntry || null
+  };
+
+  const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+
+  try {
+    await fetch(activeUrl, {
+      method: "POST",
+      mode: "no-cors",
+      headers: { "Content-Type": "text/plain;charset=utf-8" },
+      body: JSON.stringify(payload),
+      signal: controller ? controller.signal : undefined
+    });
+    if (timer) clearTimeout(timer);
+    const timeStr = new Date().toLocaleTimeString("id-ID", { hour: "2-digit", minute: "2-digit" });
+    updateStorageBadge("connected", `Bukti tersimpan (${timeStr})`);
+    return true;
+  } catch (err) {
+    if (timer) clearTimeout(timer);
+    console.warn("Fast upload bukti fallback/error:", err);
+    updateStorageBadge("offline", "Cache Lokal (GSheet Lambat/Offline)");
+    return false;
+  }
+}
+
 // ============================================================================
 // REAL-TIME PULL & NOTIFIKASI UNTUK ADMIN (POLLING KE GOOGLE SHEET)
 // ============================================================================
@@ -3721,7 +3764,7 @@ function loadDataToFormPembayaran(t) {
   }
 }
 
-function compressImageBase64(file, maxWidth = 500, maxHeight = 500, quality = 0.55) {
+function compressImageBase64(file, maxWidth = 500, maxHeight = 500, quality = 0.55, maxChars = 42000) {
   return new Promise((resolve) => {
     if (!file || !file.type || !file.type.startsWith("image/")) {
       resolve("");
@@ -3760,8 +3803,8 @@ function compressImageBase64(file, maxWidth = 500, maxHeight = 500, quality = 0.
         let q = quality;
         let compressedDataUrl = canvas.toDataURL("image/jpeg", q);
         
-        // Ensure compressed image is strictly under 45,000 characters to fit inside a single Google Sheet cell safely
-        while (compressedDataUrl.length > 42000 && q > 0.2) {
+        // Ensure compressed image fits within maxChars
+        while (compressedDataUrl.length > maxChars && q > 0.2) {
           q -= 0.1;
           compressedDataUrl = canvas.toDataURL("image/jpeg", q);
         }
@@ -3777,7 +3820,7 @@ function compressImageBase64(file, maxWidth = 500, maxHeight = 500, quality = 0.
 async function previewBuktiTransfer(input) {
   if (input.files && input.files[0]) {
     const file = input.files[0];
-    const compressedBase64 = await compressImageBase64(file, 500, 500, 0.55);
+    const compressedBase64 = await compressImageBase64(file, 700, 700, 0.65, 120000);
     document.getElementById("img-preview-bukti").src = compressedBase64;
     document.getElementById("preview-bukti-wrapper").style.display = "block";
   }
@@ -3792,7 +3835,7 @@ async function simpanFormPembayaran() {
 
   if (fileInput && fileInput.files && fileInput.files[0]) {
     try {
-      previewImg = await compressImageBase64(fileInput.files[0], 500, 500, 0.55);
+      previewImg = await compressImageBase64(fileInput.files[0], 700, 700, 0.65, 120000);
     } catch (e) {
       console.error("Image compression error:", e);
     }
@@ -3809,13 +3852,13 @@ async function simpanFormPembayaran() {
     }
 
     t.status = "Menunggu Verifikasi";
-    saveState();
-    addAuditLog("Upload Pembayaran", `Warga rumah ${t.blokNo} (${t.pemilik}) mengunggah pembayaran sebesar ${formatRp(inputNominal)} (Tagihan: ${formatRp(t.nominal)})`);
+    const logEntry = addAuditLog("Upload Pembayaran", `Warga rumah ${t.blokNo} (${t.pemilik}) mengunggah pembayaran sebesar ${formatRp(inputNominal)} (Tagihan: ${formatRp(t.nominal)})`);
+    saveState({ skipCloudSync: true });
 
-    // Loading: tunggu bukti bayar benar-benar tersinkron ke Google Sheet
-    // agar warga tidak bingung (kalau langsung pindah halaman, datanya beda sendiri).
-    showBootLoading("Menyinkronkan pembayaran...", "Mengirim bukti bayar ke Google Sheet");
-    await waitForSyncConnected();
+    // Loading tetap dipertahankan agar warga yakin bukti bayar sudah terkirim & tersinkron
+    showBootLoading("Menyinkronkan pembayaran...", "Mengunggah bukti bayar ke Google Drive & Sheet");
+    await syncUploadBuktiFast(t, logEntry);
+    hideBootLoading();
 
     alert("Bukti pembayaran berhasil dikompresi & dikirim! Status telah diubah menjadi 'Menunggu Verifikasi'. Silakan tunggu verifikasi admin.");
 
