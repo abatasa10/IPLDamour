@@ -609,6 +609,79 @@ function saveBuktiToDriveFolder(ss, tagihan) {
   return "https://drive.google.com/thumbnail?id=" + file.getId() + "&sz=w1000";
 }
 
+// Utilitas 1x jalan dari editor Apps Script:
+// Memindahkan semua foto Base64 lama di sheet Tagihan ke folder Google Drive & menggantinya dengan link Drive.
+function migrateOldBase64ToDrive() {
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var sheet = ss.getSheetByName("Tagihan");
+  if (!sheet) {
+    Logger.log("Sheet Tagihan tidak ditemukan.");
+    return;
+  }
+
+  var lastRow = sheet.getLastRow();
+  var lastCol = sheet.getLastColumn();
+  if (lastRow <= 1 || lastCol === 0) {
+    Logger.log("Sheet Tagihan kosong.");
+    return;
+  }
+
+  var data = sheet.getRange(1, 1, lastRow, lastCol).getValues();
+  var headers = data[0].map(function (h) { return String(h || "").trim(); });
+  var colIdx = {
+    id: headers.indexOf("id"),
+    blokNo: headers.indexOf("blokNo"),
+    bulan: headers.indexOf("bulan"),
+    tahun: headers.indexOf("tahun"),
+    periode: headers.indexOf("periode"),
+    buktiTransfer: headers.indexOf("buktiTransfer")
+  };
+
+  if (colIdx.buktiTransfer === -1) {
+    Logger.log("Kolom buktiTransfer tidak ditemukan.");
+    return;
+  }
+
+  var migrated = 0;
+  var skipped = 0;
+  var failed = 0;
+
+  for (var i = 1; i < data.length; i++) {
+    var row = data[i];
+    var bukti = String(row[colIdx.buktiTransfer] || "");
+    if (bukti.indexOf("data:image/") !== 0) {
+      skipped++;
+      continue;
+    }
+
+    var tagihanObj = {
+      id: colIdx.id !== -1 ? row[colIdx.id] : "",
+      blokNo: colIdx.blokNo !== -1 ? row[colIdx.blokNo] : "",
+      bulan: colIdx.bulan !== -1 ? row[colIdx.bulan] : "",
+      tahun: colIdx.tahun !== -1 ? row[colIdx.tahun] : "",
+      periode: colIdx.periode !== -1 ? row[colIdx.periode] : "",
+      buktiTransfer: bukti
+    };
+
+    try {
+      var driveUrl = saveBuktiToDriveFolder(ss, tagihanObj);
+      if (driveUrl) {
+        sheet.getRange(i + 1, colIdx.buktiTransfer + 1).setValue(driveUrl);
+        migrated++;
+      } else {
+        failed++;
+      }
+    } catch (err) {
+      failed++;
+      Logger.log("Gagal migrasi baris " + (i + 1) + " (" + tagihanObj.id + "): " + err);
+    }
+  }
+
+  var summary = "Migrasi selesai — Dipindah ke Drive: " + migrated + ", Dilewati (bukan Base64): " + skipped + ", Gagal: " + failed;
+  Logger.log(summary);
+  return summary;
+}
+
 // Update 1 baris tagihan saat warga upload bukti bayar (tetap hormati status-forward-only)
 function upsertTagihanUploadInPlace(sheet, item, defaultHeaders) {
   if (!sheet || !item || !item.id) return;
