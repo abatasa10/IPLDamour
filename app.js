@@ -2217,6 +2217,22 @@ function syncKasFast(sheetName, op, itemOrId, auditLogEntry = null, timeoutMs = 
   );
 }
 
+// Fast-path #4: reset 1 tagihan kembali ke Menunggu Pembayaran tanpa full sync 9 sheet
+function syncResetTagihanFast(tagihan, extraTagihan = [], auditLogEntry = null, timeoutMs = 8000) {
+  return postFastPathToGoogleSheet(
+    {
+      action: "resetTagihan",
+      adminAction: true,
+      tagihan: sanitizeTagihanForSheet(tagihan),
+      extraTagihan: (extraTagihan || []).map(sanitizeTagihanForSheet),
+      auditLogEntry: auditLogEntry || null
+    },
+    "Mereset tagihan...",
+    "Reset tersimpan",
+    timeoutMs
+  );
+}
+
 // ============================================================================
 // REAL-TIME PULL & NOTIFIKASI UNTUK ADMIN (POLLING KE GOOGLE SHEET)
 // ============================================================================
@@ -5404,9 +5420,9 @@ function tandaiLunasSebelumSistem(id) {
 }
 
 function revertOverpaymentFromNextMonth(blokNo, currentMonth, currentYear, kelebihan) {
-  if (!appState || !appState.tagihan || kelebihan <= 0) return;
+  if (!appState || !appState.tagihan || kelebihan <= 0) return [];
   const currentMonthIdx = MONTH_NAMES.indexOf(currentMonth);
-  if (currentMonthIdx === -1) return;
+  if (currentMonthIdx === -1) return [];
   const nextMonthIdx = (currentMonthIdx + 1) % 12;
   const nextMonthName = MONTH_NAMES[nextMonthIdx];
   const nextYear = (nextMonthIdx === 0) ? (parseInt(currentYear, 10) + 1).toString() : currentYear.toString();
@@ -5414,24 +5430,24 @@ function revertOverpaymentFromNextMonth(blokNo, currentMonth, currentYear, keleb
   const nextBill = appState.tagihan.find(
     (nb) => normalizeBlok(nb.blokNo) === cleanBlok && nb.bulan === nextMonthName && (nb.tahun || "").toString() === nextYear
   );
-  if (nextBill) {
-    if (nextBill.potonganDeposit && nextBill.potonganDeposit > 0) {
-      const revertAmt = Math.min(nextBill.potonganDeposit, kelebihan);
-      nextBill.nominal = (parseFloat(nextBill.nominal) || 0) + revertAmt;
-      nextBill.potonganDeposit = Math.max(0, nextBill.potonganDeposit - revertAmt);
-      if (Array.isArray(nextBill.rincianItems)) {
-        nextBill.rincianItems = nextBill.rincianItems.filter((item) => !item.nama.includes(currentMonth));
-      }
-      if (nextBill.metode === "Saldo Lebih Bayar") {
-        nextBill.status = "Menunggu Pembayaran";
-        nextBill.tglBayar = "-";
-        nextBill.metode = "-";
-      }
+  if (nextBill && nextBill.potonganDeposit && nextBill.potonganDeposit > 0) {
+    const revertAmt = Math.min(nextBill.potonganDeposit, kelebihan);
+    nextBill.nominal = (parseFloat(nextBill.nominal) || 0) + revertAmt;
+    nextBill.potonganDeposit = Math.max(0, nextBill.potonganDeposit - revertAmt);
+    if (Array.isArray(nextBill.rincianItems)) {
+      nextBill.rincianItems = nextBill.rincianItems.filter((item) => !item.nama.includes(currentMonth));
     }
+    if (nextBill.metode === "Saldo Lebih Bayar") {
+      nextBill.status = "Menunggu Pembayaran";
+      nextBill.tglBayar = "-";
+      nextBill.metode = "-";
+    }
+    return [nextBill];
   }
+  return [];
 }
 
-function resetTagihanMenungguPembayaran(id) {
+async function resetTagihanMenungguPembayaran(id) {
   const isAdmin = currentUser && currentUser.role === "admin";
   if (!isAdmin) {
     alert("Hanya Admin yang berhak mereset status tagihan.");
@@ -5446,9 +5462,10 @@ function resetTagihanMenungguPembayaran(id) {
 
   if (confirm(`Reset tagihan rumah ${t.blokNo} - ${t.pemilik} (${t.bulan || ""} ${t.tahun || ""}) kembali ke 'Menunggu Pembayaran' dan bersihkan bukti transfer?`)) {
     // Revert overpayment from subsequent month if applicable
+    let revertedBills = [];
     if (parseFloat(t.jumlahDibayar) > parseFloat(t.nominal)) {
       const kelebihan = parseFloat(t.jumlahDibayar) - parseFloat(t.nominal);
-      revertOverpaymentFromNextMonth(t.blokNo, t.bulan, t.tahun, kelebihan);
+      revertedBills = revertOverpaymentFromNextMonth(t.blokNo, t.bulan, t.tahun, kelebihan) || [];
     }
 
     t.status = "Menunggu Pembayaran";
@@ -5459,22 +5476,24 @@ function resetTagihanMenungguPembayaran(id) {
 
     // Recalculate Cash Balance
     getCalculatedKasBalance();
-    saveState();
+    const logEntry = addAuditLog("Reset Tagihan", `Tagihan ${t.blokNo} (${t.pemilik}) direset ke Menunggu Pembayaran oleh Admin.`);
+    saveState({ skipCloudSync: true });
 
-    // Sync to Google Sheet with adminAction & skipPreMerge to prevent rollback
-    autoSyncToGoogleSheet(true, { adminAction: true, forceReplace: true, skipPreMerge: true });
-    addAuditLog("Reset Tagihan", `Tagihan ${t.blokNo} (${t.pemilik}) direset ke Menunggu Pembayaran oleh Admin.`);
-    
+    closeModal("modal-edit-tagihan");
+    closeModal("modal-verifikasi-tagihan");
+    closeModal("modal-detail-tagihan");
+    if (typeof currentDetailTagihanId !== "undefined") {
+      currentDetailTagihanId = null;
+    }
+
+    showBootLoading("Mereset tagihan...", "Menyimpan perubahan ke Google Sheet");
+    await syncResetTagihanFast(t, revertedBills, logEntry);
+    hideBootLoading();
+
     renderDaftarTagihan();
     renderDashboard();
     renderKasArusKasTable();
     updateAdminNotifications();
-    closeModal("modal-edit-tagihan");
-    closeModal("modal-verifikasi-tagihan");
-
-    if (typeof currentDetailTagihanId !== "undefined" && currentDetailTagihanId === id) {
-      viewDetailTagihan(id);
-    }
 
     alert(`Tagihan rumah ${t.blokNo} (${t.pemilik}) berhasil direset ke 'Menunggu Pembayaran'!`);
   }

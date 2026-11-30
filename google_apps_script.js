@@ -52,7 +52,7 @@ function doGet(e) {
       komponenIPL: getSheetData(komponenSheet, "id"),
       masterEvent: getSheetData(eventSheet, "id"),
       users: getSheetData(usersSheet, "username"),
-      auditLog: getSheetData(auditSheet, "id"),
+      auditLog: getRecentAuditLogs(auditSheet, 100),
       ringkasanKas: getRingkasanKasData(ringkasanSheet),
       targetIPL: getSheetData(targetSheet, "id")
     };
@@ -196,6 +196,38 @@ function doPost(e) {
         .setMimeType(ContentService.MimeType.JSON);
     }
 
+    // FAST-PATH #4: Reset 1 tagihan kembali ke Menunggu Pembayaran (hapus buktiTransfer) tanpa full sync 9 sheet
+    if (contents.action === "resetTagihan" && contents.tagihan) {
+      var tagihanSheetReset = ss.getSheetByName("Tagihan") || createTagihanSheet(ss);
+      var tagihanHeadersReset = ["id", "periode", "bulan", "tahun", "rumahId", "blokNo", "pemilik", "kelompokIPL", "nominal", "jumlahDibayar", "potonganDeposit", "status", "tglBayar", "metode", "buktiTransfer", "rincianItems", "catatanKhusus"];
+      var resetItem = contents.tagihan;
+      resetItem._clearBukti = true;
+      var resetList = [resetItem];
+      if (contents.extraTagihan && Array.isArray(contents.extraTagihan)) {
+        contents.extraTagihan.forEach(function (item) {
+          if (item && item.id) resetList.push(item);
+        });
+      }
+      upsertRowsInPlace(tagihanSheetReset, resetList, "id", tagihanHeadersReset);
+
+      if (contents.auditLogEntry && contents.auditLogEntry.id) {
+        var auditSheetReset = ss.getSheetByName("AuditLog") || createAuditLogSheet(ss);
+        appendRowWithHeaders(auditSheetReset, contents.auditLogEntry, ["id", "timestamp", "actor", "action", "detail"]);
+      }
+
+      var kasComputedReset = computeRingkasanKas(ss);
+      updateRingkasanKasSheet(ss.getSheetByName("RingkasanKas") || createRingkasanKasSheet(ss), kasComputedReset);
+
+      result = {
+        status: "success",
+        action: "resetTagihan",
+        message: "Tagihan berhasil direset secara instan!",
+        ringkasanKas: kasComputedReset
+      };
+      return ContentService.createTextOutput(JSON.stringify(result))
+        .setMimeType(ContentService.MimeType.JSON);
+    }
+
     function sheetOpts() {
       return { replaceAllowed: forceReplace, statusForwardOnly: !adminAction };
     }
@@ -310,15 +342,29 @@ function keyOfRow(row, keyField) {
 function mergeRows(base, overlay) {
   var out = {};
   if (base && typeof base === "object") { for (var k in base) { if (base.hasOwnProperty(k)) out[k] = base[k]; } }
-  if (overlay && typeof overlay === "object") { for (var k2 in overlay) { if (overlay.hasOwnProperty(k2)) out[k2] = overlay[k2]; } }
-  // Pertahankan URL Drive buktiTransfer jika overlay hanya berisi placeholder terpotong atau kosong
-  if (base && typeof base.buktiTransfer === "string" && base.buktiTransfer.indexOf("http") === 0) {
+  if (overlay && typeof overlay === "object") { for (var k2 in overlay) { if (overlay.hasOwnProperty(k2) && k2 !== "_clearBukti") out[k2] = overlay[k2]; } }
+  // Pertahankan URL Drive buktiTransfer jika overlay hanya berisi placeholder terpotong atau kosong,
+  // KECUALI jika memang aksi eksplisit resetTagihan (_clearBukti: true).
+  var isExplicitClear = !!(overlay && overlay._clearBukti === true);
+  if (!isExplicitClear && base && typeof base.buktiTransfer === "string" && base.buktiTransfer.indexOf("http") === 0) {
     var incBukti = overlay ? String(overlay.buktiTransfer || "") : "";
     if (!incBukti || incBukti === "-" || incBukti.indexOf("ukuran terlalu besar") !== -1) {
       out.buktiTransfer = base.buktiTransfer;
     }
   }
   return out;
+}
+
+// Ambil maksimal N AuditLog terbaru (urut terbaru di atas) agar payload doGet tetap ringan
+function getRecentAuditLogs(sheet, limit) {
+  var all = getSheetData(sheet, "id");
+  if (!all || all.length === 0) return [];
+  all.sort(function (a, b) {
+    var numA = parseInt(String(a.id || "").replace(/\D/g, ""), 10) || 0;
+    var numB = parseInt(String(b.id || "").replace(/\D/g, ""), 10) || 0;
+    return numB - numA;
+  });
+  return all.slice(0, limit || 100);
 }
 
 function isPaidishStatus(s) {
