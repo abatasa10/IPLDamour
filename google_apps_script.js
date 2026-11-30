@@ -202,6 +202,8 @@ function doPost(e) {
       var tagihanHeadersReset = ["id", "periode", "bulan", "tahun", "rumahId", "blokNo", "pemilik", "kelompokIPL", "nominal", "jumlahDibayar", "potonganDeposit", "status", "tglBayar", "metode", "buktiTransfer", "rincianItems", "catatanKhusus"];
       var resetItem = contents.tagihan;
       resetItem._clearBukti = true;
+      // Pindahkan file foto bukti lama di Google Drive ke Sampah (Trash) agar folder tetap bersih
+      trashOldDriveProofIfAny(tagihanSheetReset, resetItem.id);
       var resetList = [resetItem];
       if (contents.extraTagihan && Array.isArray(contents.extraTagihan)) {
         contents.extraTagihan.forEach(function (item) {
@@ -713,6 +715,40 @@ function saveBuktiToDriveFolder(ss, tagihan) {
 
   // Endpoint thumbnail resmi Google Drive yang stabil untuk <img src> dan link preview
   return "https://drive.google.com/thumbnail?id=" + file.getId() + "&sz=w1000";
+}
+
+// Hapus/pindahkan ke Trash file foto bukti transfer lama di Google Drive saat tagihan di-reset
+function trashOldDriveProofIfAny(sheet, tagihanId) {
+  if (!sheet || !tagihanId) return;
+  try {
+    var lastRow = sheet.getLastRow();
+    var lastCol = sheet.getLastColumn();
+    if (lastRow <= 1 || lastCol === 0) return;
+
+    var headers = sheet.getRange(1, 1, 1, lastCol).getValues()[0].map(function (h) {
+      return String(h || "").trim();
+    });
+    var idIdx = headers.indexOf("id");
+    var buktiIdx = headers.indexOf("buktiTransfer");
+    if (idIdx === -1 || buktiIdx === -1) return;
+
+    var needle = String(tagihanId).trim().toLowerCase();
+    var data = sheet.getRange(2, 1, lastRow - 1, lastCol).getValues();
+    for (var i = 0; i < data.length; i++) {
+      if (String(data[i][idIdx] || "").trim().toLowerCase() === needle) {
+        var url = String(data[i][buktiIdx] || "");
+        if (url.indexOf("drive.google.com") !== -1) {
+          var m = url.match(/[?&]id=([a-zA-Z0-9_-]+)/) || url.match(/\/d\/([a-zA-Z0-9_-]+)/);
+          if (m && m[1]) {
+            try {
+              DriveApp.getFileById(m[1]).setTrashed(true);
+            } catch (e) {}
+          }
+        }
+        break;
+      }
+    }
+  } catch (err) {}
 }
 
 // Utilitas 1x jalan dari editor Apps Script:
