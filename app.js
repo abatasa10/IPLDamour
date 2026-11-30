@@ -2127,9 +2127,8 @@ function sanitizeTagihanForSheet(t) {
   return copy;
 }
 
-// Fast-path: kirim hanya 1 tagihan yang diverifikasi (+ tagihan bulan depan jika lebih bayar + 1 log)
-// sehingga Google Apps Script tidak perlu menulis ulang 9 sheet sekaligus.
-async function syncVerifyTagihanFast(tagihan, extraTagihan = [], auditLogEntry = null, timeoutMs = 8000) {
+// Helper bersama untuk semua fast-path POST ke Google Apps Script
+async function postFastPathToGoogleSheet(payload, syncingText, successLabel, timeoutMs = 8000) {
   const activeUrl = getGoogleSheetUrl();
   if (!activeUrl) {
     updateStorageBadge("offline", "Storage: Cache Lokal (Belum Set URL)");
@@ -2141,14 +2140,7 @@ async function syncVerifyTagihanFast(tagihan, extraTagihan = [], auditLogEntry =
     autoSyncDebounceTimer = null;
   }
 
-  updateStorageBadge("syncing", "Menyimpan verifikasi...");
-  const payload = {
-    action: "verifyTagihan",
-    adminAction: true,
-    tagihan: sanitizeTagihanForSheet(tagihan),
-    extraTagihan: (extraTagihan || []).map(sanitizeTagihanForSheet),
-    auditLogEntry: auditLogEntry || null
-  };
+  updateStorageBadge("syncing", syncingText);
 
   const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
   const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
@@ -2163,57 +2155,66 @@ async function syncVerifyTagihanFast(tagihan, extraTagihan = [], auditLogEntry =
     });
     if (timer) clearTimeout(timer);
     const timeStr = new Date().toLocaleTimeString("id-ID", { hour: "2-digit", minute: "2-digit" });
-    updateStorageBadge("connected", `Verifikasi tersimpan (${timeStr})`);
+    updateStorageBadge("connected", `${successLabel} (${timeStr})`);
     return true;
   } catch (err) {
     if (timer) clearTimeout(timer);
-    console.warn("Fast verify sync fallback/error:", err);
+    console.warn(`Fast-path (${payload.action}) fallback/error:`, err);
     updateStorageBadge("offline", "Cache Lokal (GSheet Lambat/Offline)");
     return false;
   }
 }
 
+// Fast-path #1: kirim hanya 1 tagihan yang diverifikasi (+ tagihan bulan depan jika lebih bayar + 1 log)
+function syncVerifyTagihanFast(tagihan, extraTagihan = [], auditLogEntry = null, timeoutMs = 8000) {
+  return postFastPathToGoogleSheet(
+    {
+      action: "verifyTagihan",
+      adminAction: true,
+      tagihan: sanitizeTagihanForSheet(tagihan),
+      extraTagihan: (extraTagihan || []).map(sanitizeTagihanForSheet),
+      auditLogEntry: auditLogEntry || null
+    },
+    "Menyimpan verifikasi...",
+    "Verifikasi tersimpan",
+    timeoutMs
+  );
+}
+
 // Fast-path #2: kirim 1 tagihan + gambar bukti base64 untuk disimpan ke folder Google Drive & 1 baris Sheet
-async function syncUploadBuktiFast(tagihan, auditLogEntry = null, timeoutMs = 12000) {
-  const activeUrl = getGoogleSheetUrl();
-  if (!activeUrl) {
-    updateStorageBadge("offline", "Storage: Cache Lokal (Belum Set URL)");
-    return false;
-  }
+function syncUploadBuktiFast(tagihan, auditLogEntry = null, timeoutMs = 12000) {
+  return postFastPathToGoogleSheet(
+    {
+      action: "uploadBukti",
+      tagihan: { ...tagihan },
+      auditLogEntry: auditLogEntry || null
+    },
+    "Mengunggah bukti bayar...",
+    "Bukti tersimpan",
+    timeoutMs
+  );
+}
 
-  if (autoSyncDebounceTimer) {
-    clearTimeout(autoSyncDebounceTimer);
-    autoSyncDebounceTimer = null;
-  }
-
-  updateStorageBadge("syncing", "Mengunggah bukti bayar...");
+// Fast-path #3: tambah/edit/hapus 1 baris Pengeluaran atau PemasukanLain tanpa menulis ulang 9 sheet
+function syncKasFast(sheetName, op, itemOrId, auditLogEntry = null, timeoutMs = 8000) {
   const payload = {
-    action: "uploadBukti",
-    tagihan: { ...tagihan },
+    action: "kasAction",
+    adminAction: true,
+    sheetName: sheetName,
+    op: op,
     auditLogEntry: auditLogEntry || null
   };
-
-  const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
-  const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
-
-  try {
-    await fetch(activeUrl, {
-      method: "POST",
-      mode: "no-cors",
-      headers: { "Content-Type": "text/plain;charset=utf-8" },
-      body: JSON.stringify(payload),
-      signal: controller ? controller.signal : undefined
-    });
-    if (timer) clearTimeout(timer);
-    const timeStr = new Date().toLocaleTimeString("id-ID", { hour: "2-digit", minute: "2-digit" });
-    updateStorageBadge("connected", `Bukti tersimpan (${timeStr})`);
-    return true;
-  } catch (err) {
-    if (timer) clearTimeout(timer);
-    console.warn("Fast upload bukti fallback/error:", err);
-    updateStorageBadge("offline", "Cache Lokal (GSheet Lambat/Offline)");
-    return false;
+  if (op === "delete") {
+    payload.id = itemOrId;
+  } else {
+    payload.item = itemOrId;
   }
+  return postFastPathToGoogleSheet(
+    payload,
+    "Menyimpan data kas...",
+    "Kas tersimpan",
+    timeoutMs
+  );
 }
 
 // ============================================================================
@@ -4449,7 +4450,7 @@ function editPengeluaran(id) {
   openModal("modal-pengeluaran");
 }
 
-function savePengeluaran() {
+async function savePengeluaran() {
   const id = document.getElementById("form-pgl-id").value;
   const tglInput = document.getElementById("form-pgl-tanggal").value;
   const selKategori = document.getElementById("form-pgl-kategori").value;
@@ -4469,38 +4470,43 @@ function savePengeluaran() {
 
   const tglFormatted = tglInput ? tglInput.split("-").reverse().join("/") : new Date().toLocaleDateString("id-ID");
 
+  let savedItem = null;
   if (id) {
     const idx = appState.pengeluaran.findIndex((p) => p.id === id);
     if (idx !== -1) {
       appState.pengeluaran[idx] = { ...appState.pengeluaran[idx], tanggal: tglFormatted, kategori: finalKategori, penerima: pen, nominal: nom };
+      savedItem = appState.pengeluaran[idx];
     }
   } else {
     if (!appState.pengeluaran) appState.pengeluaran = [];
-    appState.pengeluaran.unshift({
+    savedItem = {
       id: `PGL-${Date.now()}`,
       tanggal: tglFormatted,
       kategori: finalKategori,
       penerima: pen,
       keterangan: finalKategori,
       nominal: nom
-    });
-
+    };
+    appState.pengeluaran.unshift(savedItem);
   }
 
   getCalculatedKasBalance();
-
-  saveState();
-
-  autoSyncToGoogleSheet(true);
-
+  saveState({ skipCloudSync: true });
   closeModal("modal-pengeluaran");
+
+  if (savedItem) {
+    showBootLoading("Menyinkronkan pengeluaran...", "Menyimpan langsung ke Google Sheet");
+    await syncKasFast("Pengeluaran", "upsert", savedItem);
+    hideBootLoading();
+  }
+
   renderPengeluaranTable();
   renderDashboard();
   renderKasArusKasTable();
   alert("Data pengeluaran berhasil disimpan dan disinkronkan ke Google Spreadsheet!");
 }
 
-function deletePengeluaran(id) {
+async function deletePengeluaran(id) {
   if (!confirm("Apakah Anda yakin ingin menghapus catatan pengeluaran ini?")) return;
 
   if (!appState || !appState.pengeluaran) return;
@@ -4509,19 +4515,23 @@ function deletePengeluaran(id) {
   const detailKeterangan = targetItem ? `${targetItem.kategori} (${formatRp(targetItem.nominal)})` : id;
 
   appState.pengeluaran = appState.pengeluaran.filter((p) => String(p.id) !== String(id));
-  
+
   getCalculatedKasBalance();
-  saveState();
-  addAuditLog("Hapus Pengeluaran", `Menghapus pengeluaran: ${detailKeterangan}`);
+  const logEntry = addAuditLog("Hapus Pengeluaran", `Menghapus pengeluaran: ${detailKeterangan}`);
+  saveState({ skipCloudSync: true });
+
+  showBootLoading("Menghapus pengeluaran...", "Menyinkronkan ke Google Sheet");
+  await syncKasFast("Pengeluaran", "delete", id, logEntry);
+  hideBootLoading();
 
   renderPengeluaranTable();
   renderDashboard();
   renderKasArusKasTable();
-  
+
   alert("Catatan pengeluaran berhasil dihapus!");
 }
 
-function inputSaldoKasSaatIni() {
+async function inputSaldoKasSaatIni() {
   const currentKas = appState.ringkasanKas ? appState.ringkasanKas.kasSaatIni : 0;
   const val = prompt("Masukkan nominal Kas yang tersedia saat ini (Rp):", currentKas);
   if (val === null) return;
@@ -4541,30 +4551,34 @@ function inputSaldoKasSaatIni() {
   const existingAwal = appState.pemasukanLain.find((p) => p.kategori === "Saldo Awal Kas");
   const todayFormatted = new Date().toLocaleDateString("id-ID");
 
+  let savedSaldoItem = null;
   if (existingAwal) {
     existingAwal.nominal = nom;
     if (!existingAwal.tanggal) {
       existingAwal.tanggal = todayFormatted;
     }
+    savedSaldoItem = existingAwal;
   } else {
-    appState.pemasukanLain.unshift({
+    savedSaldoItem = {
       id: `PEM-${Date.now()}`,
       tanggal: todayFormatted,
       kategori: "Saldo Awal Kas",
       penerima: "Pengurus IPL",
       keterangan: "Saldo Awal Kas Tersedia",
       nominal: nom
-    });
+    };
+    appState.pemasukanLain.unshift(savedSaldoItem);
   }
 
-  saveState();
+  saveState({ skipCloudSync: true });
+  if (appState.settings && appState.settings.googleSheetApiUrl) {
+    showBootLoading("Menyinkronkan saldo kas...", "Menyimpan langsung ke Google Sheet");
+    await syncKasFast("PemasukanLain", "upsert", savedSaldoItem);
+    hideBootLoading();
+  }
+
   renderDashboard();
   renderKasArusKasTable();
-
-  // Trigger live background sync to Google Spreadsheet if connected
-  if (appState.settings && appState.settings.googleSheetApiUrl) {
-    autoSyncToGoogleSheet(true);
-  }
 
   alert(`Berhasil memperbarui Kas Saat Ini menjadi ${formatRp(nom)} dan tersimpan ke Google Spreadsheet!`);
 }
@@ -4626,7 +4640,7 @@ function calculateBankRekonSelisih() {
   }
 }
 
-function simpanRekonsiliasiBank() {
+async function simpanRekonsiliasiBank() {
   const currentKas = appState.ringkasanKas ? appState.ringkasanKas.kasSaatIni : 0;
   const inputBankVal = parseFloat(document.getElementById("rekon-bank-balance").value);
   const tglInput = document.getElementById("rekon-tanggal").value;
@@ -4646,23 +4660,30 @@ function simpanRekonsiliasiBank() {
 
   const tglFormatted = tglInput ? tglInput.split("-").reverse().join("/") : new Date().toLocaleDateString("id-ID");
 
+  let savedRekonItem = null;
   if (selisih > 0) {
     if (!appState.pemasukanLain) appState.pemasukanLain = [];
-    appState.pemasukanLain.unshift({
+    savedRekonItem = {
       id: `MSK-${Date.now()}`,
       tanggal: tglFormatted,
       kategori: "Bunga Bank",
       penerima: "Bank (Bunga Netto)",
       keterangan: ket,
       nominal: selisih
-    });
-
+    };
+    appState.pemasukanLain.unshift(savedRekonItem);
   }
 
   getCalculatedKasBalance();
-
-  saveState();
+  saveState({ skipCloudSync: true });
   closeModal("modal-rekon-bank");
+
+  if (savedRekonItem) {
+    showBootLoading("Menyinkronkan penyesuaian kas...", "Menyimpan langsung ke Google Sheet");
+    await syncKasFast("PemasukanLain", "upsert", savedRekonItem);
+    hideBootLoading();
+  }
+
   alert(`Berhasil menyesuaikan saldo kas bank menjadi ${formatRp(inputBankVal)}!`);
   renderDashboard();
   renderKasArusKasTable();

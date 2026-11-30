@@ -163,6 +163,39 @@ function doPost(e) {
         .setMimeType(ContentService.MimeType.JSON);
     }
 
+    // FAST-PATH #3: Tambah / Edit / Hapus 1 baris Pengeluaran atau PemasukanLain tanpa menulis ulang 9 sheet
+    if (contents.action === "kasAction" && (contents.sheetName === "Pengeluaran" || contents.sheetName === "PemasukanLain")) {
+      var kasSheet = contents.sheetName === "Pengeluaran"
+        ? (ss.getSheetByName("Pengeluaran") || createPengeluaranSheet(ss))
+        : (ss.getSheetByName("PemasukanLain") || createPemasukanLainSheet(ss));
+      var kasHeaders = ["id", "tanggal", "kategori", "penerima", "keterangan", "nominal"];
+
+      if (contents.op === "delete" && contents.id) {
+        deleteRowByKeyInPlace(kasSheet, "id", contents.id);
+      } else if (contents.item && contents.item.id) {
+        upsertRowsInPlace(kasSheet, [contents.item], "id", kasHeaders);
+      }
+
+      if (contents.auditLogEntry && contents.auditLogEntry.id) {
+        var auditSheetKas = ss.getSheetByName("AuditLog") || createAuditLogSheet(ss);
+        appendRowWithHeaders(auditSheetKas, contents.auditLogEntry, ["id", "timestamp", "actor", "action", "detail"]);
+      }
+
+      var kasComputedKas = computeRingkasanKas(ss);
+      updateRingkasanKasSheet(ss.getSheetByName("RingkasanKas") || createRingkasanKasSheet(ss), kasComputedKas);
+
+      result = {
+        status: "success",
+        action: "kasAction",
+        sheetName: contents.sheetName,
+        op: contents.op || "upsert",
+        message: "Data kas berhasil disinkronkan secara instan!",
+        ringkasanKas: kasComputedKas
+      };
+      return ContentService.createTextOutput(JSON.stringify(result))
+        .setMimeType(ContentService.MimeType.JSON);
+    }
+
     function sheetOpts() {
       return { replaceAllowed: forceReplace, statusForwardOnly: !adminAction };
     }
@@ -517,6 +550,33 @@ function upsertRowsInPlace(sheet, items, keyField, defaultHeaders) {
   }
 
   // Bersihkan baris duplikat (hapus dari bawah ke atas agar nomor baris tidak bergeser)
+  if (rowsToDelete.length > 0) {
+    rowsToDelete.sort(function (a, b) { return b - a; });
+    rowsToDelete.forEach(function (rNum) { sheet.deleteRow(rNum); });
+  }
+}
+
+// Fast-path: hapus 1 baris (beserta duplikatnya jika ada) berdasarkan key tanpa clear() seluruh sheet
+function deleteRowByKeyInPlace(sheet, keyField, targetKey) {
+  if (!sheet || !targetKey) return;
+  var lastRow = sheet.getLastRow();
+  var lastCol = sheet.getLastColumn();
+  if (lastRow <= 1 || lastCol === 0) return;
+
+  var headers = sheet.getRange(1, 1, 1, lastCol).getValues()[0].map(function (h) {
+    return String(h || "").trim();
+  });
+  var keyColIdx = headers.indexOf(keyField);
+  if (keyColIdx === -1) return;
+
+  var needle = String(targetKey).trim().toLowerCase();
+  var keyValues = sheet.getRange(2, keyColIdx + 1, lastRow - 1, 1).getValues();
+  var rowsToDelete = [];
+  for (var i = 0; i < keyValues.length; i++) {
+    if (String(keyValues[i][0] || "").trim().toLowerCase() === needle) {
+      rowsToDelete.push(i + 2);
+    }
+  }
   if (rowsToDelete.length > 0) {
     rowsToDelete.sort(function (a, b) { return b - a; });
     rowsToDelete.forEach(function (rNum) { sheet.deleteRow(rNum); });
