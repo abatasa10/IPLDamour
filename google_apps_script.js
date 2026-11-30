@@ -576,9 +576,11 @@ function saveBuktiToDriveFolder(ss, tagihan) {
   var mimeType = match[1];
   var base64Data = match[2];
   var ext = mimeType.indexOf("png") !== -1 ? "png" : "jpg";
-  var safeBlok = String(tagihan.blokNo || "UNIT").replace(/[^a-zA-Z0-9_-]/g, "");
-  var safePeriode = String(tagihan.periode || tagihan.id || Date.now()).replace(/[^a-zA-Z0-9_-]/g, "");
-  var fileName = "Bukti_" + safeBlok + "_" + safePeriode + "_" + Date.now() + "." + ext;
+  var safeBlok = String(tagihan.blokNo || "unit").trim().toLowerCase().replace(/[^a-z0-9_-]/g, "");
+  var safeBulan = String(tagihan.bulan || "").trim().toLowerCase().replace(/[^a-z0-9_-]/g, "");
+  var safeTahun = String(tagihan.tahun || "").trim().replace(/[^0-9]/g, "");
+  var periodeLabel = safeBulan ? (safeBulan + (safeTahun ? " " + safeTahun : "")) : String(tagihan.periode || tagihan.id || Date.now()).replace(/[^a-zA-Z0-9_-]/g, "");
+  var fileName = "bukti " + safeBlok + " periode " + periodeLabel + "." + ext;
 
   var folderName = "IPL_DAMOUR_BUKTI_TRANSFER";
   var folder = null;
