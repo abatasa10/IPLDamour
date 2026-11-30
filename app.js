@@ -962,7 +962,7 @@ function updatePerhitunganMonthDropdown() {
   ).join("");
 }
 
-const DEFAULT_GOOGLE_SHEET_URL = "https://script.google.com/macros/s/AKfycbyqvCo-t2FlFd49Kh2Cr3QeXj9YXvETX-33Z7Xiqs3KUcptd_xE1wT_Pfb_QTSkDdQ6yQ/exec";
+const DEFAULT_GOOGLE_SHEET_URL = "https://script.google.com/macros/s/AKfycbw_eXNX3mqICi0EbiFRW1NY6WjQJuz9ky3j5gmO8-FtDqOy0-1QgeD3Lq5A200yJW-udw/exec";
 
 function getGoogleSheetUrl() {
   if (appState && appState.settings && appState.settings.googleSheetApiUrl) {
@@ -1980,7 +1980,7 @@ function cleanUpSampahFromKomponen() {
   }
 }
 
-function saveState() {
+function saveState(opts = {}) {
   if (appState) {
     const jsonStr = JSON.stringify(appState);
     // 1. Primary Local Cache
@@ -1990,7 +1990,9 @@ function saveState() {
     localStorage.setItem("damour_ipl_db_backup", jsonStr);
     localStorage.setItem("damour_ipl_db_backup_time", new Date().toISOString());
 
-    autoSyncToGoogleSheet();
+    if (!opts || !opts.skipCloudSync) {
+      autoSyncToGoogleSheet();
+    }
   }
 }
 
@@ -2113,6 +2115,61 @@ function autoSyncToGoogleSheet(immediate = false, opts = {}) {
     executeSync();
   } else {
     autoSyncDebounceTimer = setTimeout(executeSync, 500);
+  }
+}
+
+function sanitizeTagihanForSheet(t) {
+  if (!t || typeof t !== "object") return t;
+  const copy = { ...t };
+  if (copy.buktiTransfer && copy.buktiTransfer.length > 45000) {
+    copy.buktiTransfer = "bukti: foto (ukuran terlalu besar)";
+  }
+  return copy;
+}
+
+// Fast-path: kirim hanya 1 tagihan yang diverifikasi (+ tagihan bulan depan jika lebih bayar + 1 log)
+// sehingga Google Apps Script tidak perlu menulis ulang 9 sheet sekaligus.
+async function syncVerifyTagihanFast(tagihan, extraTagihan = [], auditLogEntry = null, timeoutMs = 8000) {
+  const activeUrl = getGoogleSheetUrl();
+  if (!activeUrl) {
+    updateStorageBadge("offline", "Storage: Cache Lokal (Belum Set URL)");
+    return false;
+  }
+
+  if (autoSyncDebounceTimer) {
+    clearTimeout(autoSyncDebounceTimer);
+    autoSyncDebounceTimer = null;
+  }
+
+  updateStorageBadge("syncing", "Menyimpan verifikasi...");
+  const payload = {
+    action: "verifyTagihan",
+    adminAction: true,
+    tagihan: sanitizeTagihanForSheet(tagihan),
+    extraTagihan: (extraTagihan || []).map(sanitizeTagihanForSheet),
+    auditLogEntry: auditLogEntry || null
+  };
+
+  const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+
+  try {
+    await fetch(activeUrl, {
+      method: "POST",
+      mode: "no-cors",
+      headers: { "Content-Type": "text/plain;charset=utf-8" },
+      body: JSON.stringify(payload),
+      signal: controller ? controller.signal : undefined
+    });
+    if (timer) clearTimeout(timer);
+    const timeStr = new Date().toLocaleTimeString("id-ID", { hour: "2-digit", minute: "2-digit" });
+    updateStorageBadge("connected", `Verifikasi tersimpan (${timeStr})`);
+    return true;
+  } catch (err) {
+    if (timer) clearTimeout(timer);
+    console.warn("Fast verify sync fallback/error:", err);
+    updateStorageBadge("offline", "Cache Lokal (GSheet Lambat/Offline)");
+    return false;
   }
 }
 
@@ -3768,11 +3825,11 @@ async function simpanFormPembayaran() {
   }
 }
 
-function applyOverpaymentToNextMonth(blokNo, currentMonth, currentYear, kelebihan) {
-  if (!appState || !appState.tagihan || kelebihan <= 0) return;
+function applyOverpaymentToNextMonth(blokNo, currentMonth, currentYear, kelebihan, collectedBills = []) {
+  if (!appState || !appState.tagihan || kelebihan <= 0) return collectedBills;
 
   const currentMonthIdx = MONTH_NAMES.indexOf(currentMonth);
-  if (currentMonthIdx === -1) return;
+  if (currentMonthIdx === -1) return collectedBills;
 
   const nextMonthIdx = (currentMonthIdx + 1) % 12;
   const nextMonthName = MONTH_NAMES[nextMonthIdx];
@@ -3786,7 +3843,7 @@ function applyOverpaymentToNextMonth(blokNo, currentMonth, currentYear, kelebiha
   // If next month bill does not exist yet, generate it from house info
   if (!nextBill) {
     const r = (appState.rumah || []).find((h) => normalizeBlok(h.blokNo) === cleanBlok);
-    if (!r) return;
+    if (!r) return collectedBills;
 
     const baseTargetTanpaSampah = (appState.targetIPL && appState.targetIPL.find((t) => t.kelompok === "IPL Tanpa Sampah")?.target) || 150000;
     const baseTargetDeveloper = (appState.targetIPL && appState.targetIPL.find((t) => t.kelompok === "IPL Developer")?.target) || 166000;
@@ -3852,9 +3909,11 @@ function applyOverpaymentToNextMonth(blokNo, currentMonth, currentYear, kelebiha
     nextBill.metode = "Saldo Lebih Bayar";
     nextBill.catatanKhusus = `Lunas otomatis dari kelebihan bayar ${currentMonth} ${currentYear}`;
 
+    collectedBills.push(nextBill);
+
     // If there is still remaining surplus, cascade to subsequent month!
     if (remainingSurplus > 0) {
-      applyOverpaymentToNextMonth(cleanBlok, nextMonthName, nextYear, remainingSurplus);
+      applyOverpaymentToNextMonth(cleanBlok, nextMonthName, nextYear, remainingSurplus, collectedBills);
     }
   } else {
     nextBill.potonganDeposit = (nextBill.potonganDeposit || 0) + kelebihan;
@@ -3865,7 +3924,9 @@ function applyOverpaymentToNextMonth(blokNo, currentMonth, currentYear, kelebiha
       isDeposit: true
     });
     nextBill.catatanKhusus = `Dipotong lebih bayar ${currentMonth} Rp ${kelebihan.toLocaleString("id-ID")}`;
+    collectedBills.push(nextBill);
   }
+  return collectedBills;
 }
 
 function parseRupiahInput(val) {
@@ -4031,22 +4092,22 @@ async function submitVerifikasiTagihan() {
   if (catatan) t.catatanKhusus = catatan;
 
   let extraInfo = "";
+  let affectedNextBills = [];
   if (actualPaid > t.nominal) {
     const kelebihan = actualPaid - t.nominal;
-    applyOverpaymentToNextMonth(t.blokNo, t.bulan, t.tahun, kelebihan);
+    affectedNextBills = applyOverpaymentToNextMonth(t.blokNo, t.bulan, t.tahun, kelebihan) || [];
     extraInfo = `\n\nKelebihan Rp ${kelebihan.toLocaleString("id-ID")} otomatis dialokasikan sebagai potongan tagihan bulan berikutnya!`;
   }
 
   getCalculatedKasBalance();
-  saveState();
-  addAuditLog("Verifikasi Pembayaran", `Pembayaran rumah ${t.blokNo} (${t.pemilik}) diverifikasi LUNAS (Tagihan: ${formatRp(t.nominal)}, Dibayar: ${formatRp(actualPaid)})`);
+  const logEntry = addAuditLog("Verifikasi Pembayaran", `Pembayaran rumah ${t.blokNo} (${t.pemilik}) diverifikasi LUNAS (Tagihan: ${formatRp(t.nominal)}, Dibayar: ${formatRp(actualPaid)})`);
+  saveState({ skipCloudSync: true });
   closeModal("modal-verifikasi-tagihan");
 
-  // Tampilkan loading: tunggu verifikasi benar-benar tersinkron ke Google Sheet
-  // supaya semua halaman (Dashboard, Kas, Monitoring Tunggakan) konsisten & tidak beda-beda.
-  showBootLoading("Menyinkronkan verifikasi...", "Mengirim & menyimpan ke Google Sheet");
-  await waitForSyncConnected();
-  updateStorageBadge("connected", "Verifikasi tersimpan");
+  // Fast-path sync: hanya kirim tagihan yang diverifikasi (+ tagihan bulan depan jika lebih bayar + 1 log)
+  showBootLoading("Menyinkronkan verifikasi...", "Menyimpan langsung ke Google Sheet");
+  await syncVerifyTagihanFast(t, affectedNextBills, logEntry);
+  hideBootLoading();
 
   renderDaftarTagihan();
   renderDashboard();
@@ -5067,17 +5128,19 @@ function addAuditLog(action, detail) {
   const timestamp = new Date().toLocaleString("id-ID");
   const actor = currentUser ? `${currentUser.name} (${currentUser.username})` : "Sistem";
 
-  appState.auditLog.unshift({
+  const entry = {
     id: `LOG-${Date.now()}`,
     timestamp: timestamp,
     actor: actor,
     action: action,
     detail: detail
-  });
+  };
+  appState.auditLog.unshift(entry);
 
   if (appState.auditLog.length > 500) {
     appState.auditLog = appState.auditLog.slice(0, 500);
   }
+  return entry;
 }
 
 function renderAuditLogTable() {

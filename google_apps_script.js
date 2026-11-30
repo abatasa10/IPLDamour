@@ -90,6 +90,36 @@ function doPost(e) {
       savePushToken(ss, contents.pushToken);
     }
 
+    // FAST-PATH: Verifikasi / update tagihan spesifik tanpa menulis ulang 9 sheet
+    if (contents.action === "verifyTagihan" && contents.tagihan) {
+      var tagihanSheet = ss.getSheetByName("Tagihan") || createTagihanSheet(ss);
+      var tagihanHeaders = ["id", "periode", "bulan", "tahun", "rumahId", "blokNo", "pemilik", "kelompokIPL", "nominal", "jumlahDibayar", "potonganDeposit", "status", "tglBayar", "metode", "buktiTransfer", "rincianItems", "catatanKhusus"];
+      var itemsToUpsert = [contents.tagihan];
+      if (contents.extraTagihan && Array.isArray(contents.extraTagihan)) {
+        contents.extraTagihan.forEach(function (item) {
+          if (item && item.id) itemsToUpsert.push(item);
+        });
+      }
+      upsertRowsInPlace(tagihanSheet, itemsToUpsert, "id", tagihanHeaders);
+
+      if (contents.auditLogEntry && contents.auditLogEntry.id) {
+        var auditSheet = ss.getSheetByName("AuditLog") || createAuditLogSheet(ss);
+        appendRowWithHeaders(auditSheet, contents.auditLogEntry, ["id", "timestamp", "actor", "action", "detail"]);
+      }
+
+      var kasComputedFast = computeRingkasanKas(ss);
+      updateRingkasanKasSheet(ss.getSheetByName("RingkasanKas") || createRingkasanKasSheet(ss), kasComputedFast);
+
+      result = {
+        status: "success",
+        action: "verifyTagihan",
+        message: "Verifikasi tagihan berhasil disimpan secara instan!",
+        ringkasanKas: kasComputedFast
+      };
+      return ContentService.createTextOutput(JSON.stringify(result))
+        .setMimeType(ContentService.MimeType.JSON);
+    }
+
     function sheetOpts() {
       return { replaceAllowed: forceReplace, statusForwardOnly: !adminAction };
     }
@@ -350,6 +380,102 @@ function updateSheetData(sheet, dataArray, keyField, defaultHeaders, opts) {
   });
 
   sheet.getRange(2, 1, rowsToAppend.length, headers.length).setValues(rowsToAppend);
+}
+
+// Fast-path: update 1..N baris spesifik di tempat tanpa clear() & tulis ulang seluruh sheet
+function upsertRowsInPlace(sheet, items, keyField, defaultHeaders) {
+  if (!sheet || !items || !items.length) return;
+
+  var lastRow = sheet.getLastRow();
+  var lastCol = sheet.getLastColumn();
+  var headers = [];
+
+  if (lastRow === 0 || lastCol === 0) {
+    headers = (defaultHeaders || []).slice();
+    if (headers.length > 0) sheet.appendRow(headers);
+    lastRow = 1;
+    lastCol = headers.length;
+  } else {
+    headers = sheet.getRange(1, 1, 1, lastCol).getValues()[0].map(function (h) {
+      return String(h || "").trim();
+    });
+  }
+
+  var keyColIdx = headers.indexOf(keyField);
+  if (keyColIdx === -1) {
+    // Fallback jika struktur header tidak standar
+    updateSheetData(sheet, items, keyField, defaultHeaders, { replaceAllowed: false, statusForwardOnly: false });
+    return;
+  }
+
+  var rowIndexByKey = {};
+  if (lastRow > 1) {
+    var keyValues = sheet.getRange(2, keyColIdx + 1, lastRow - 1, 1).getValues();
+    for (var i = 0; i < keyValues.length; i++) {
+      var k = String(keyValues[i][0] || "").trim();
+      if (k) rowIndexByKey[k] = i + 2; // 1-based row number
+    }
+  }
+
+  var rowsToAppend = [];
+  items.forEach(function (item) {
+    if (!item) return;
+    var key = keyOfRow(item, keyField);
+    if (!key) return;
+
+    var existingRowNum = rowIndexByKey[key];
+    var merged = item;
+
+    if (existingRowNum) {
+      var existingVals = sheet.getRange(existingRowNum, 1, 1, headers.length).getValues()[0];
+      var existingObj = {};
+      for (var c = 0; c < headers.length; c++) {
+        if (headers[c]) existingObj[headers[c]] = existingVals[c];
+      }
+      merged = mergeRows(existingObj, item);
+      var updatedRow = headers.map(function (h) {
+        var val = merged[h];
+        if (val === undefined || val === null) return "";
+        if (typeof val === "object") return JSON.stringify(val);
+        return val;
+      });
+      sheet.getRange(existingRowNum, 1, 1, headers.length).setValues([updatedRow]);
+    } else {
+      var newRow = headers.map(function (h) {
+        var val = merged[h];
+        if (val === undefined || val === null) return "";
+        if (typeof val === "object") return JSON.stringify(val);
+        return val;
+      });
+      rowsToAppend.push(newRow);
+    }
+  });
+
+  if (rowsToAppend.length > 0) {
+    sheet.getRange(lastRow + 1, 1, rowsToAppend.length, headers.length).setValues(rowsToAppend);
+  }
+}
+
+function appendRowWithHeaders(sheet, rowObj, defaultHeaders) {
+  if (!sheet || !rowObj) return;
+  var lastRow = sheet.getLastRow();
+  var lastCol = sheet.getLastColumn();
+  var headers = [];
+  if (lastRow === 0 || lastCol === 0) {
+    headers = (defaultHeaders || []).slice();
+    if (headers.length > 0) sheet.appendRow(headers);
+  } else {
+    headers = sheet.getRange(1, 1, 1, lastCol).getValues()[0].map(function (h) {
+      return String(h || "").trim();
+    });
+  }
+  var rowVals = headers.map(function (h) {
+    var val = rowObj[h];
+    if (val === undefined || val === null) return "";
+    if (typeof val === "object") return JSON.stringify(val);
+    return val;
+  });
+  sheet.appendRow(rowVals);
 }
 
 function createRumahSheet(ss) {
