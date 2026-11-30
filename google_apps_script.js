@@ -459,15 +459,23 @@ function upsertRowsInPlace(sheet, items, keyField, defaultHeaders) {
   }
 
   var rowIndexByKey = {};
+  var dupRowsByKey = {};
   if (lastRow > 1) {
     var keyValues = sheet.getRange(2, keyColIdx + 1, lastRow - 1, 1).getValues();
     for (var i = 0; i < keyValues.length; i++) {
-      var k = String(keyValues[i][0] || "").trim();
-      if (k) rowIndexByKey[k] = i + 2; // 1-based row number
+      var k = String(keyValues[i][0] || "").trim().toLowerCase();
+      if (!k) continue;
+      if (!rowIndexByKey[k]) {
+        rowIndexByKey[k] = i + 2; // 1-based row number (pertahankan baris pertama)
+      } else {
+        if (!dupRowsByKey[k]) dupRowsByKey[k] = [];
+        dupRowsByKey[k].push(i + 2);
+      }
     }
   }
 
   var rowsToAppend = [];
+  var rowsToDelete = [];
   items.forEach(function (item) {
     if (!item) return;
     var key = keyOfRow(item, keyField);
@@ -490,6 +498,9 @@ function upsertRowsInPlace(sheet, items, keyField, defaultHeaders) {
         return val;
       });
       sheet.getRange(existingRowNum, 1, 1, headers.length).setValues([updatedRow]);
+      if (dupRowsByKey[key]) {
+        dupRowsByKey[key].forEach(function (rNum) { rowsToDelete.push(rNum); });
+      }
     } else {
       var newRow = headers.map(function (h) {
         var val = merged[h];
@@ -503,6 +514,12 @@ function upsertRowsInPlace(sheet, items, keyField, defaultHeaders) {
 
   if (rowsToAppend.length > 0) {
     sheet.getRange(lastRow + 1, 1, rowsToAppend.length, headers.length).setValues(rowsToAppend);
+  }
+
+  // Bersihkan baris duplikat (hapus dari bawah ke atas agar nomor baris tidak bergeser)
+  if (rowsToDelete.length > 0) {
+    rowsToDelete.sort(function (a, b) { return b - a; });
+    rowsToDelete.forEach(function (rNum) { sheet.deleteRow(rNum); });
   }
 }
 
