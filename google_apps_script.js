@@ -545,6 +545,28 @@ function appendRowWithHeaders(sheet, rowObj, defaultHeaders) {
   sheet.appendRow(rowVals);
 }
 
+// Jalankan fungsi ini 1x dari editor Apps Script untuk mengaktifkan izin Drive & membuat folder bukti
+function testDriveFolderPermission() {
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var folderName = "IPL_DAMOUR_BUKTI_TRANSFER";
+  var folder = null;
+  try {
+    var ssFile = DriveApp.getFileById(ss.getId());
+    var parents = ssFile.getParents();
+    if (parents.hasNext()) {
+      var parentFolder = parents.next();
+      var subFolders = parentFolder.getFoldersByName(folderName);
+      folder = subFolders.hasNext() ? subFolders.next() : parentFolder.createFolder(folderName);
+    }
+  } catch (e) {}
+  if (!folder) {
+    var rootFolders = DriveApp.getFoldersByName(folderName);
+    folder = rootFolders.hasNext() ? rootFolders.next() : DriveApp.createFolder(folderName);
+  }
+  Logger.log("Folder siap: " + folder.getName() + " | URL: " + folder.getUrl());
+  return folder.getUrl();
+}
+
 // Simpan gambar bukti transfer (Base64 data URL) ke 1 folder khusus di Google Drive
 function saveBuktiToDriveFolder(ss, tagihan) {
   var dataUrl = String(tagihan.buktiTransfer || "");
