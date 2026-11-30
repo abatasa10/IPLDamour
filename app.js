@@ -369,12 +369,12 @@ async function handleLoginSubmit(e) {
     // FCM Push Notification: daftarkan token setelah login sukses
     if (window.initFCMAfterLogin) window.initFCMAfterLogin(found);
 
-    // Catat aktivitas login (memicu sinkronisasi ke Google Sheet)
-    addAuditLog("Login System", `User ${found.name} (${found.username}) berhasil login`);
-
-    // TUNGGU sinkron selesai (badge HIJAU) sebelum masuk halaman utama,
-    // sehingga user masuk dalam kondisi "Terhubung", bukan "Menyinkronkan...".
-    await waitForSyncConnected();
+    // Catat aktivitas login ke Google Sheet lewat fast-path (tetap tampilkan loading agar user yakin terhubung)
+    const loginLog = addAuditLog("Login System", `User ${found.name} (${found.username}) berhasil login`);
+    saveState({ skipCloudSync: true });
+    showBootLoading("Menyinkronkan data...", "Menyiapkan sesi & mencatat login");
+    await syncAuditLogFast(loginLog);
+    hideBootLoading();
 
     const savedView = localStorage.getItem("damour_last_view") || "dashboard";
     showView(savedView);
@@ -2229,6 +2229,20 @@ function syncResetTagihanFast(tagihan, extraTagihan = [], auditLogEntry = null, 
     },
     "Mereset tagihan...",
     "Reset tersimpan",
+    timeoutMs
+  );
+}
+
+// Fast-path #5: catat 1 baris AuditLog (mis. saat Login) tanpa menulis ulang 9 sheet
+function syncAuditLogFast(auditLogEntry, timeoutMs = 8000) {
+  if (!auditLogEntry) return Promise.resolve(false);
+  return postFastPathToGoogleSheet(
+    {
+      action: "appendAuditLog",
+      auditLogEntry: auditLogEntry
+    },
+    "Menyinkronkan sesi...",
+    "Terhubung",
     timeoutMs
   );
 }

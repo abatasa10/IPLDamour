@@ -230,6 +230,19 @@ function doPost(e) {
         .setMimeType(ContentService.MimeType.JSON);
     }
 
+    // FAST-PATH #5: Catat 1 baris AuditLog (mis. saat Login) tanpa menulis ulang 9 sheet
+    if (contents.action === "appendAuditLog" && contents.auditLogEntry && contents.auditLogEntry.id) {
+      var auditSheetFast = ss.getSheetByName("AuditLog") || createAuditLogSheet(ss);
+      appendRowWithHeaders(auditSheetFast, contents.auditLogEntry, ["id", "timestamp", "actor", "action", "detail"]);
+      result = {
+        status: "success",
+        action: "appendAuditLog",
+        message: "AuditLog berhasil dicatat!"
+      };
+      return ContentService.createTextOutput(JSON.stringify(result))
+        .setMimeType(ContentService.MimeType.JSON);
+    }
+
     function sheetOpts() {
       return { replaceAllowed: forceReplace, statusForwardOnly: !adminAction };
     }
