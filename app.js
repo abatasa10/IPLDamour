@@ -4152,15 +4152,28 @@ async function submitVerifikasiTagihan() {
   await syncVerifyTagihanFast(t, affectedNextBills, logEntry);
   hideBootLoading();
 
-  renderDaftarTagihan();
   renderDashboard();
   renderKasArusKasTable();
   renderMonitoringTunggakan();
   updateAdminNotifications();
 
-  if (typeof currentDetailTagihanId !== "undefined" && currentDetailTagihanId === id) {
-    viewDetailTagihan(id);
+  // Tutup modal detail jika sebelumnya verifikasi dibuka dari modal detail
+  if (typeof closeModal === "function") {
+    closeModal("modal-detail-tagihan");
   }
+  if (typeof currentDetailTagihanId !== "undefined") {
+    currentDetailTagihanId = null;
+  }
+
+  // Jika filter sedang terkunci di "Menunggu Verifikasi", reset ke Semua agar baris yang baru Lunas terlihat
+  const statusFilter = document.getElementById("filter-tagihan-status");
+  if (statusFilter && statusFilter.value === "Menunggu Verifikasi") {
+    statusFilter.value = "";
+  }
+
+  // Arahkan kembali ke halaman utama Daftar Tagihan dengan status terbaru
+  showView("daftar-tagihan");
+  renderDaftarTagihan();
 
   alert(`Pembayaran rumah ${t.blokNo} (${t.pemilik}) berhasil diverifikasi LUNAS sebesar ${formatRp(actualPaid)} masuk ke Kas!${extraInfo}`);
 }
