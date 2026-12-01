@@ -6715,9 +6715,12 @@ function updateMonitoringNavBadge(count) {
 function checkWargaTunggakanAlert(user) {
   if (!appState || !user || !user.blokNo || user.blokNo === "-") return;
 
+  // Popup tunggakan hanya muncul jika tanggal > 25 (akhir bulan)
+  if (new Date().getDate() <= 25) return;
+
   const blok = normalizeBlok(user.blokNo);
   const unpaidBills = (appState.tagihan || []).filter(t =>
-    normalizeBlok(t.blokNo) === blok && t.status !== "Lunas"
+    normalizeBlok(t.blokNo) === blok && t.status !== "Lunas" && t.status !== "Menunggu Verifikasi"
   );
 
   if (unpaidBills.length === 0) return; // Lunas semua, jangan tampilkan
