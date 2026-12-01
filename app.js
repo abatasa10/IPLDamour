@@ -962,7 +962,7 @@ function updatePerhitunganMonthDropdown() {
   ).join("");
 }
 
-const DEFAULT_GOOGLE_SHEET_URL = "https://script.google.com/macros/s/AKfycbw_eXNX3mqICi0EbiFRW1NY6WjQJuz9ky3j5gmO8-FtDqOy0-1QgeD3Lq5A200yJW-udw/exec";
+const DEFAULT_GOOGLE_SHEET_URL = "https://script.google.com/macros/s/AKfycbwICmNOy_eR3mFU4Qis84w3Cqs4Y8VU-b3CULlR4c-Y_MqxjrusBQQ4skZXkmsnN2k0CA/exec";
 
 function getGoogleSheetUrl() {
   if (appState && appState.settings && appState.settings.googleSheetApiUrl) {
