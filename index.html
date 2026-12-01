@@ -1375,12 +1375,6 @@
               </div>
               <div class="mt-filter-controls">
                 <div class="mt-select-wrapper">
-                  <label for="mt-filter-periode" class="mt-select-label"><i class="ri-calendar-event-line"></i> Periode Bulan:</label>
-                  <select id="mt-filter-periode" class="form-control" onchange="renderMonitoringTunggakan()">
-                    <option value="semua">Semua Periode (Akumulasi)</option>
-                  </select>
-                </div>
-                <div class="mt-select-wrapper">
                   <label for="mt-filter-status" class="mt-select-label"><i class="ri-filter-3-line"></i> Status:</label>
                   <select id="mt-filter-status" class="form-control" onchange="renderMonitoringTunggakan()">
                     <option value="semua">Semua Status</option>
@@ -1389,6 +1383,18 @@
                   </select>
                 </div>
               </div>
+            </div>
+
+            <!-- Checkbox Filter Periode -->
+            <div class="mt-periode-box">
+              <div class="mt-periode-header">
+                <span class="mt-select-label"><i class="ri-calendar-check-line"></i> Periode Tunggakan:</span>
+                <div class="mt-periode-actions">
+                  <button type="button" class="btn btn-outline btn-sm mt-periode-btn" onclick="setAllMtPeriodes(true)">Pilih Semua</button>
+                  <button type="button" class="btn btn-outline btn-sm mt-periode-btn" onclick="setAllMtPeriodes(false)">Kosongkan</button>
+                </div>
+              </div>
+              <div id="mt-periode-checkboxes" class="mt-periode-checkboxes"></div>
             </div>
 
             <!-- Progress Bar -->

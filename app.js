@@ -6488,6 +6488,38 @@ function setMonitoringView(mode) {
   }
 }
 
+// State pilihan checkbox periode di Monitoring Tunggakan (null = semua periode terpilih)
+let _mtSelectedPeriodes = null;
+let _mtAvailablePeriodeKeys = [];
+
+function getTagihanPeriodeMeta(t) {
+  let bulan = t && t.bulan ? String(t.bulan).trim() : "";
+  let tahun = t && t.tahun ? String(t.tahun).trim() : "";
+  if ((!bulan || !tahun) && t && t.periode && String(t.periode).includes("-")) {
+    const parts = String(t.periode).split("-");
+    if (!tahun && /^\d{4}$/.test(parts[0])) tahun = parts[0];
+    if (!bulan && parts[1] && MONTH_NAMES.includes(parts[1])) bulan = parts[1];
+  }
+  if (!bulan) return null;
+  const key = `${tahun || "0000"}-${bulan}`;
+  const label = tahun ? `${bulan} ${tahun}` : bulan;
+  const sortKey = bulanToKey(tahun || "2000", bulan);
+  return { key, label, sortKey };
+}
+
+function onMtPeriodeCheckboxChange() {
+  const container = document.getElementById("mt-periode-checkboxes");
+  if (!container) return;
+  const checkedBoxes = Array.from(container.querySelectorAll('input[type="checkbox"]:checked'));
+  _mtSelectedPeriodes = new Set(checkedBoxes.map((cb) => cb.value));
+  renderMonitoringTunggakan();
+}
+
+function setAllMtPeriodes(selectAll) {
+  _mtSelectedPeriodes = selectAll ? null : new Set();
+  renderMonitoringTunggakan();
+}
+
 function renderMonitoringTunggakan() {
   if (!appState) return;
 
@@ -6495,36 +6527,40 @@ function renderMonitoringTunggakan() {
 
   const searchVal = (document.getElementById("mt-search")?.value || "").toLowerCase();
   const filterStatus = document.getElementById("mt-filter-status")?.value || "semua";
-  const filterPeriodeEl = document.getElementById("mt-filter-periode");
-  let filterPeriode = filterPeriodeEl?.value || "semua";
+  const periodeContainer = document.getElementById("mt-periode-checkboxes");
 
-  // --- Populate period filter dynamically (by month only) ---
-  if (filterPeriodeEl) {
-    const rawMonths = [...new Set(
-      (appState.tagihan || []).map(t => {
-        if (t.bulan) return t.bulan;
-        if (t.periode && t.periode.includes("-")) return t.periode.split("-")[1];
-        return null;
-      }).filter(Boolean)
-    )];
-
-    // Sort months chronologically descending (newest first)
-    rawMonths.sort((a, b) => MONTH_NAMES.indexOf(b) - MONTH_NAMES.indexOf(a));
-
-    const currentVal = filterPeriodeEl.value;
-    const currentOpts = Array.from(filterPeriodeEl.options).map(o => o.value);
-    const expectedOpts = ["semua", ...rawMonths];
-
-    if (JSON.stringify(currentOpts) !== JSON.stringify(expectedOpts)) {
-      filterPeriodeEl.innerHTML =
-        `<option value="semua">Semua Periode (Akumulasi)</option>` +
-        rawMonths.map(m => `<option value="${m}">${m}</option>`).join("");
-
-      if (currentVal && expectedOpts.includes(currentVal)) {
-        filterPeriodeEl.value = currentVal;
-      }
+  // --- Kumpulkan daftar periode unik dari seluruh tagihan (terbaru di depan) ---
+  const periodeMap = new Map();
+  (appState.tagihan || []).forEach((t) => {
+    const meta = getTagihanPeriodeMeta(t);
+    if (meta && !periodeMap.has(meta.key)) {
+      periodeMap.set(meta.key, meta);
     }
-    filterPeriode = filterPeriodeEl.value || "semua";
+  });
+  const availablePeriodes = Array.from(periodeMap.values()).sort((a, b) =>
+    b.sortKey.localeCompare(a.sortKey)
+  );
+  _mtAvailablePeriodeKeys = availablePeriodes.map((p) => p.key);
+
+  // Jika belum ada pilihan manual (_mtSelectedPeriodes === null), pilih semua periode
+  const selectedSet = _mtSelectedPeriodes === null
+    ? new Set(_mtAvailablePeriodeKeys)
+    : _mtSelectedPeriodes;
+
+  if (periodeContainer) {
+    if (availablePeriodes.length === 0) {
+      periodeContainer.innerHTML = `<span style="font-size: 0.8rem; color: var(--text-muted);">Belum ada periode tagihan.</span>`;
+    } else {
+      periodeContainer.innerHTML = availablePeriodes.map((p) => {
+        const isChecked = selectedSet.has(p.key);
+        return `
+          <label class="mt-periode-chip ${isChecked ? "checked" : ""}">
+            <input type="checkbox" value="${p.key}" ${isChecked ? "checked" : ""} onchange="onMtPeriodeCheckboxChange()">
+            <span>${p.label}</span>
+          </label>
+        `;
+      }).join("");
+    }
   }
 
   // --- Build per-block summary ---
@@ -6535,20 +6571,13 @@ function renderMonitoringTunggakan() {
     const blok = normalizeBlok(r.blokNo);
     const houseBills = tagihanList.filter(t => normalizeBlok(t.blokNo) === blok);
 
-    let unpaidBills = [];
-    let lunasBills = [];
+    const periodBills = houseBills.filter((t) => {
+      const meta = getTagihanPeriodeMeta(t);
+      return meta ? selectedSet.has(meta.key) : false;
+    });
 
-    if (filterPeriode === "semua") {
-      // Akumulasi semua tagihan
-      unpaidBills = houseBills.filter(t => t.status !== "Lunas");
-      lunasBills = houseBills.filter(t => t.status === "Lunas");
-    } else {
-      // Bulan spesifik (contoh: Agustus) — agregasi semua tahun
-      const periodBills = houseBills.filter(t => t.bulan === filterPeriode);
-
-      unpaidBills = periodBills.filter(t => t.status !== "Lunas");
-      lunasBills = periodBills.filter(t => t.status === "Lunas");
-    }
+    const unpaidBills = periodBills.filter(t => t.status !== "Lunas");
+    const lunasBills = periodBills.filter(t => t.status === "Lunas");
 
     const isMenunggak = unpaidBills.length > 0;
     const isLunas = !isMenunggak && lunasBills.length > 0;
@@ -6603,10 +6632,15 @@ function renderMonitoringTunggakan() {
   if (progressBar) progressBar.style.width = `${pct}%`;
   if (progressLabel) progressLabel.textContent = `${totalLunas.length} / ${totalRumah} unit lunas (${pct}%)`;
   if (progressTitle) {
-    if (filterPeriode === "semua") {
+    const selectedList = availablePeriodes.filter((p) => selectedSet.has(p.key));
+    if (selectedList.length === 0) {
+      progressTitle.textContent = "Progress Pembayaran (Belum Ada Periode Dipilih)";
+    } else if (selectedList.length === availablePeriodes.length) {
       progressTitle.textContent = "Progress Pembayaran (Semua Periode)";
+    } else if (selectedList.length <= 2) {
+      progressTitle.textContent = `Progress Pembayaran (${selectedList.map((p) => p.label).join(", ")})`;
     } else {
-      progressTitle.textContent = `Progress Pembayaran Bulan ${filterPeriode}`;
+      progressTitle.textContent = `Progress Pembayaran (${selectedList.length} Periode Dipilih)`;
     }
   }
 
