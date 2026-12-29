@@ -2336,7 +2336,12 @@ function mergeCloudTagihanIntoLocal(cloudTagihan) {
         return out;
       }
       out.status = cloudStatus;
-      if (!hasCloudBukti) {
+      const cloudPaid = parseFloat(cloudT.jumlahDibayar) || 0;
+      if (cloudPaid > 0) {
+        out.jumlahDibayar = cloudPaid;
+        if (cloudT.tglBayar && cloudT.tglBayar !== "-") out.tglBayar = cloudT.tglBayar;
+        if (cloudT.catatanKhusus) out.catatanKhusus = cloudT.catatanKhusus;
+      } else if (!hasCloudBukti) {
         out.buktiTransfer = "";
         out.jumlahDibayar = 0;
         out.tglBayar = "-";
