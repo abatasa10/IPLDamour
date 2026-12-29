@@ -2140,6 +2140,10 @@ async function postFastPathToGoogleSheet(payload, syncingText, successLabel, tim
     autoSyncDebounceTimer = null;
   }
 
+  // Jeda polling GET sementara agar tidak balapan dengan POST yang sedang dikirim
+  _lastLocalWriteAt = Date.now();
+  _pauseCloudPullUntil = Date.now() + 8000;
+
   updateStorageBadge("syncing", syncingText);
 
   const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
@@ -2260,6 +2264,18 @@ function isSuperAdmin() {
   return u === "ridwan" || u === "c16" || b === "c16";
 }
 
+let _lastCloudPullAt = 0;
+let _isCloudPullInFlight = false;
+let _pauseCloudPullUntil = 0;
+let _lastLocalWriteAt = 0;
+const _recentLocalTagihanUpdates = {};
+
+function markLocalTagihanUpdated(id) {
+  if (!id) return;
+  _recentLocalTagihanUpdates[id] = Date.now();
+  _lastLocalWriteAt = Date.now();
+}
+
 function startRealTimeCloudPolling() {
   if (_cloudPollTimer) return;
   pullCloudAndNotify();
@@ -2268,7 +2284,10 @@ function startRealTimeCloudPolling() {
   }, 45000);
 
   const refreshOnVisible = () => {
-    if (!document.hidden) pullCloudAndNotify();
+    // Cooldown 15 detik agar fokus/tutup alert/tutup file-picker tidak spam GET berulang-ulang
+    if (!document.hidden && Date.now() - _lastCloudPullAt >= 15000) {
+      pullCloudAndNotify();
+    }
   };
   document.addEventListener("visibilitychange", refreshOnVisible);
   window.addEventListener("focus", refreshOnVisible);
@@ -2311,6 +2330,11 @@ function mergeCloudTagihanIntoLocal(cloudTagihan) {
       if (cloudT.tglBayar && cloudT.tglBayar !== "-") out.tglBayar = cloudT.tglBayar;
       if (cloudT.jumlahDibayar !== undefined && cloudT.jumlahDibayar !== null && cloudT.jumlahDibayar !== "") out.jumlahDibayar = cloudT.jumlahDibayar;
     } else if (cloudStatus === "Menunggu Pembayaran" || cloudStatus === "Menunggak") {
+      // Jangan timpa perubahan lokal yang baru saja dilakukan (<= 30 detik lalu) oleh hasil GET lama
+      const recentLocalTs = _recentLocalTagihanUpdates[cloudT.id] || 0;
+      if (Date.now() - recentLocalTs < 30000 && !isLocalUnpaid) {
+        return out;
+      }
       out.status = cloudStatus;
       if (!hasCloudBukti) {
         out.buktiTransfer = "";
@@ -2331,14 +2355,21 @@ async function pullCloudAndNotify() {
   // Real-time polling berlaku untuk SEMUA user yang login (admin maupun warga),
   // agar data terbaru (verifikasi pembayaran, dsb.) sampai tanpa perlu login ulang.
   if (!appState || !currentUser) return;
+  if (_isCloudPullInFlight || Date.now() < _pauseCloudPullUntil) return;
   const activeUrl = getGoogleSheetUrl();
   if (!activeUrl) return;
 
+  _isCloudPullInFlight = true;
+  const pullStartedAt = Date.now();
   try {
     const cloudRes = await fetch(activeUrl);
+    _lastCloudPullAt = Date.now();
     if (!cloudRes || !cloudRes.ok) return;
     const cloudData = await cloudRes.json();
     if (!cloudData || typeof cloudData !== "object" || cloudData.status !== "success") return;
+
+    // Jika ada aksi simpan lokal yang terjadi saat GET sedang berjalan, abaikan hasil GET lama ini
+    if (_lastLocalWriteAt > pullStartedAt) return;
 
     mergeCloudTagihanIntoLocal(cloudData.tagihan);
 
@@ -2380,6 +2411,8 @@ async function pullCloudAndNotify() {
     updateStorageBadge("connected", `Terakhir sinkron: ${now.toLocaleTimeString("id-ID", { hour: "2-digit", minute: "2-digit" })}`);
   } catch (e) {
     console.log("Real-time cloud pull gagal:", e);
+  } finally {
+    _isCloudPullInFlight = false;
   }
 }
 
@@ -3883,6 +3916,7 @@ async function simpanFormPembayaran() {
     }
 
     t.status = "Menunggu Verifikasi";
+    markLocalTagihanUpdated(t.id);
     const logEntry = addAuditLog("Upload Pembayaran", `Warga rumah ${t.blokNo} (${t.pemilik}) mengunggah pembayaran sebesar ${formatRp(inputNominal)} (Tagihan: ${formatRp(t.nominal)})`);
     saveState({ skipCloudSync: true });
 
@@ -4164,12 +4198,14 @@ async function submitVerifikasiTagihan() {
   t.tglBayar = tglBayarFormatted;
   t.metode = metode;
   if (catatan) t.catatanKhusus = catatan;
+  markLocalTagihanUpdated(t.id);
 
   let extraInfo = "";
   let affectedNextBills = [];
   if (actualPaid > t.nominal) {
     const kelebihan = actualPaid - t.nominal;
     affectedNextBills = applyOverpaymentToNextMonth(t.blokNo, t.bulan, t.tahun, kelebihan) || [];
+    affectedNextBills.forEach((nb) => { if (nb && nb.id) markLocalTagihanUpdated(nb.id); });
     extraInfo = `\n\nKelebihan Rp ${kelebihan.toLocaleString("id-ID")} otomatis dialokasikan sebagai potongan tagihan bulan berikutnya!`;
   }
 
@@ -5487,6 +5523,8 @@ async function resetTagihanMenungguPembayaran(id) {
     t.tglBayar = "-";
     t.metode = "-";
     t.jumlahDibayar = 0;
+    delete _recentLocalTagihanUpdates[t.id];
+    _lastLocalWriteAt = Date.now();
 
     // Recalculate Cash Balance
     getCalculatedKasBalance();
