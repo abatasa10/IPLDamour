@@ -1015,14 +1015,17 @@ function computeRingkasanKas(ss) {
 
   var masukIPL = 0;
   tagihan.forEach(function (t) {
-    if (!t || t.status !== "Lunas") return;
+    if (!t) return;
+    var isPaidStatus = t.status === "Lunas";
+    var isPartialUnderpaid = t.status === "Menunggak" && money(t.jumlahDibayar) > 0;
+    if (!isPaidStatus && !isPartialUnderpaid) return;
     var metode = String(t.metode || "");
     if (metode === "Sudah Bayar Sblm Sistem" || metode === "Saldo Lebih Bayar") return;
     var tglStr = (t.tglBayar === undefined || t.tglBayar === null) ? "" : String(t.tglBayar);
     if (tglStr.indexOf("Sudah Lunas") !== -1 || tglStr.indexOf("Lebih Bayar Bulan Lalu") !== -1) return;
     if (t.jumlahDibayar !== undefined && t.jumlahDibayar !== null && t.jumlahDibayar !== "") {
       masukIPL += money(t.jumlahDibayar);
-    } else {
+    } else if (isPaidStatus) {
       masukIPL += money(t.nominal);
     }
   });

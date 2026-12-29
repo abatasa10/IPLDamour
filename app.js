@@ -4207,7 +4207,7 @@ function onVerifNominalInput(val) {
     diffBox.style.background = "#fffbeb";
     diffBox.style.color = "#92400e";
     diffBox.style.border = "1px solid #fde68a";
-    diffBox.innerHTML = `<i class="ri-alert-line" style="font-weight:700;"></i> <strong>Kurang Bayar ${formatRp(diff)}</strong>: Nominal masuk Kas sebesar ${formatRp(currentPaid)}, dan kekurangan ${formatRp(diff)} otomatis ditambahkan ke tagihan bulan berikutnya.`;
+    diffBox.innerHTML = `<i class="ri-alert-line" style="font-weight:700;"></i> <strong>Kurang Bayar ${formatRp(diff)}</strong>: Nominal ${formatRp(currentPaid)} masuk Kas, dan sisa kekurangan ${formatRp(diff)} tercatat sebagai <strong>Menunggak</strong> di Monitoring Tunggakan.`;
   } else {
     diffBox.style.background = "#eff6ff";
     diffBox.style.color = "#1e40af";
@@ -4233,11 +4233,17 @@ async function submitVerifikasiTagihan() {
   const metode = document.getElementById("verif-metode-bayar")?.value || "Transfer";
   const catatan = document.getElementById("verif-catatan")?.value.trim() || "";
 
-  t.status = "Lunas";
+  const isKurangBayar = actualPaid < (parseFloat(t.nominal) || 0);
+  t.status = isKurangBayar ? "Menunggak" : "Lunas";
   t.jumlahDibayar = actualPaid;
   t.tglBayar = tglBayarFormatted;
   t.metode = metode;
-  if (catatan) t.catatanKhusus = catatan;
+  if (catatan) {
+    t.catatanKhusus = catatan;
+  } else if (isKurangBayar) {
+    const kekurangan = (parseFloat(t.nominal) || 0) - actualPaid;
+    t.catatanKhusus = `Kurang bayar ${formatRp(kekurangan)} (dibayar ${formatRp(actualPaid)} dari ${formatRp(t.nominal)})`;
+  }
   markLocalTagihanUpdated(t.id);
 
   let extraInfo = "";
@@ -4247,11 +4253,9 @@ async function submitVerifikasiTagihan() {
     affectedNextBills = applyOverpaymentToNextMonth(t.blokNo, t.bulan, t.tahun, kelebihan) || [];
     affectedNextBills.forEach((nb) => { if (nb && nb.id) markLocalTagihanUpdated(nb.id); });
     extraInfo = `\n\nKelebihan Rp ${kelebihan.toLocaleString("id-ID")} otomatis dialokasikan sebagai potongan tagihan bulan berikutnya!`;
-  } else if (actualPaid < t.nominal) {
-    const kekurangan = t.nominal - actualPaid;
-    affectedNextBills = applyUnderpaymentToNextMonth(t.blokNo, t.bulan, t.tahun, kekurangan) || [];
-    affectedNextBills.forEach((nb) => { if (nb && nb.id) markLocalTagihanUpdated(nb.id); });
-    extraInfo = `\n\nKekurangan Rp ${kekurangan.toLocaleString("id-ID")} otomatis ditambahkan ke tagihan bulan berikutnya!`;
+  } else if (isKurangBayar) {
+    const kekurangan = (parseFloat(t.nominal) || 0) - actualPaid;
+    extraInfo = `\n\nStatus dicatat Menunggak karena kurang bayar ${formatRp(kekurangan)} (otomatis masuk Monitoring Tunggakan).`;
   }
 
   getCalculatedKasBalance();
@@ -4287,7 +4291,11 @@ async function submitVerifikasiTagihan() {
   showView("daftar-tagihan");
   renderDaftarTagihan();
 
-  alert(`Pembayaran rumah ${t.blokNo} (${t.pemilik}) berhasil diverifikasi LUNAS sebesar ${formatRp(actualPaid)} masuk ke Kas!${extraInfo}`);
+  alert(
+    isKurangBayar
+      ? `Pembayaran rumah ${t.blokNo} (${t.pemilik}) sebesar ${formatRp(actualPaid)} berhasil masuk ke Kas!${extraInfo}`
+      : `Pembayaran rumah ${t.blokNo} (${t.pemilik}) berhasil diverifikasi LUNAS sebesar ${formatRp(actualPaid)} masuk ke Kas!${extraInfo}`
+  );
 }
 
 function verifikasiLunasTagihan(id) {
@@ -5372,8 +5380,20 @@ function getCalculatedKasBalance() {
   if (!appState) return 0;
 
   const totalMasukIPL = (appState.tagihan || [])
-    .filter((t) => t.status === "Lunas" && t.metode !== "Sudah Bayar Sblm Sistem" && t.metode !== "Saldo Lebih Bayar" && (!t.tglBayar || (!t.tglBayar.includes("Sudah Lunas") && !t.tglBayar.includes("Lebih Bayar Bulan Lalu"))))
-    .reduce((sum, t) => sum + (parseFloat(t.jumlahDibayar !== undefined && t.jumlahDibayar !== null && t.jumlahDibayar !== "" ? t.jumlahDibayar : t.nominal) || 0), 0);
+    .filter((t) => {
+      const isPaidStatus = t.status === "Lunas";
+      const isPartialUnderpaid = t.status === "Menunggak" && (parseFloat(t.jumlahDibayar) || 0) > 0;
+      return (isPaidStatus || isPartialUnderpaid) &&
+        t.metode !== "Sudah Bayar Sblm Sistem" &&
+        t.metode !== "Saldo Lebih Bayar" &&
+        (!t.tglBayar || (!t.tglBayar.includes("Sudah Lunas") && !t.tglBayar.includes("Lebih Bayar Bulan Lalu")));
+    })
+    .reduce((sum, t) => {
+      if (t.jumlahDibayar !== undefined && t.jumlahDibayar !== null && t.jumlahDibayar !== "") {
+        return sum + (parseFloat(t.jumlahDibayar) || 0);
+      }
+      return sum + (t.status === "Lunas" ? (parseFloat(t.nominal) || 0) : 0);
+    }, 0);
 
   const totalMasukLain = (appState.pemasukanLain || [])
     .reduce((sum, p) => sum + (parseFloat(p.nominal) || 0), 0);
@@ -5927,10 +5947,15 @@ function openWhatsAppGroupReportModal() {
     }
   }
 
-  // Load rekening tersimpan dari localStorage
+  // Load rekening tersimpan dari localStorage (fallback ke rekening tetap Seabank)
+  const DEFAULT_REKENING_INFO = "Seabank: 901217660552 a.n. Ridwan Al Aziz";
   if (rekeningInput) {
     const savedRek = localStorage.getItem("damour_wa_rekening_info");
-    rekeningInput.value = savedRek !== null ? savedRek : "Bank BCA: 1234-567-890 a.n. Kas IPL Perumahan D'Amour";
+    const useSaved = savedRek && savedRek.trim() && !savedRek.includes("1234-567-890");
+    rekeningInput.value = useSaved ? savedRek : DEFAULT_REKENING_INFO;
+    if (!useSaved) {
+      localStorage.setItem("damour_wa_rekening_info", DEFAULT_REKENING_INFO);
+    }
   }
 
   updateWhatsAppReportPreview();
@@ -5952,6 +5977,7 @@ function updateWhatsAppReportPreview() {
   const tipe = document.getElementById("wa-report-tipe")?.value || "tgl25";
   const showNominal = document.getElementById("wa-report-opt-nominal")?.checked !== false;
   const showRekening = document.getElementById("wa-report-opt-rekening")?.checked !== false;
+  const excludeDeveloper = document.getElementById("wa-report-opt-no-developer")?.checked === true;
   const rekeningInfo = (document.getElementById("wa-report-rekening-input")?.value || "").trim();
   const textarea = document.getElementById("wa-report-textarea");
   const statsBadge = document.getElementById("wa-report-stats-badge");
@@ -5962,7 +5988,9 @@ function updateWhatsAppReportPreview() {
     rekWrapper.style.display = showRekening ? "block" : "none";
   }
 
-  const rumahList = appState.rumah || [];
+  const rumahList = (appState.rumah || []).filter((r) =>
+    !excludeDeveloper || r.kelompokIPL !== "IPL Developer"
+  );
   const tagihanList = appState.tagihan || [];
   const totalRumah = rumahList.length;
 
@@ -6675,7 +6703,10 @@ function renderMonitoringTunggakan() {
   }
 
   // --- Build per-block summary ---
-  const rumahList = appState.rumah || [];
+  const excludeDevMt = document.getElementById("mt-filter-no-developer")?.checked === true;
+  const rumahList = (appState.rumah || []).filter((r) =>
+    !excludeDevMt || r.kelompokIPL !== "IPL Developer"
+  );
   const tagihanList = appState.tagihan || [];
 
   const allData = rumahList.map(r => {

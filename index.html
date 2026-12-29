@@ -1382,6 +1382,10 @@
                     <option value="lunas">Lunas Saja</option>
                   </select>
                 </div>
+                <label class="mt-periode-chip" style="margin-top: auto; height: 38px;">
+                  <input type="checkbox" id="mt-filter-no-developer" onchange="renderMonitoringTunggakan()">
+                  <span>Tanpa Developer</span>
+                </label>
               </div>
             </div>
 
@@ -2415,6 +2419,10 @@
             <input type="checkbox" id="wa-report-opt-rekening" checked onchange="updateWhatsAppReportPreview()">
             <span>Sertakan Info Rekening</span>
           </label>
+          <label style="display: inline-flex; align-items: center; gap: 0.4rem; cursor: pointer;">
+            <input type="checkbox" id="wa-report-opt-no-developer" onchange="updateWhatsAppReportPreview()">
+            <span>Tanpa Developer</span>
+          </label>
         </div>
 
         <!-- Input Info Rekening (Tersimpan di LocalStorage) -->
@@ -2422,7 +2430,7 @@
           <label style="font-size: 0.78rem; font-weight: 600; color: var(--text-muted); display: block; margin-bottom: 0.2rem;">
             <i class="ri-bank-card-line"></i> Rekening Pembayaran (otomatis tersimpan):
           </label>
-          <input type="text" id="wa-report-rekening-input" class="form-control" placeholder="Contoh: BCA 1234567890 a.n. Kas IPL D'Amour" oninput="saveAndRefreshWAReportRekening()">
+          <input type="text" id="wa-report-rekening-input" class="form-control" placeholder="Seabank: 901217660552 a.n. Ridwan Al Aziz" value="Seabank: 901217660552 a.n. Ridwan Al Aziz" oninput="saveAndRefreshWAReportRekening()">
         </div>
 
         <!-- Statistik Ringkas Badge -->
