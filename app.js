@@ -3933,11 +3933,11 @@ async function simpanFormPembayaran() {
   }
 }
 
-function applyOverpaymentToNextMonth(blokNo, currentMonth, currentYear, kelebihan, collectedBills = []) {
-  if (!appState || !appState.tagihan || kelebihan <= 0) return collectedBills;
+function ensureNextMonthBill(blokNo, currentMonth, currentYear) {
+  if (!appState || !appState.tagihan) return null;
 
   const currentMonthIdx = MONTH_NAMES.indexOf(currentMonth);
-  if (currentMonthIdx === -1) return collectedBills;
+  if (currentMonthIdx === -1) return null;
 
   const nextMonthIdx = (currentMonthIdx + 1) % 12;
   const nextMonthName = MONTH_NAMES[nextMonthIdx];
@@ -3951,7 +3951,7 @@ function applyOverpaymentToNextMonth(blokNo, currentMonth, currentYear, kelebiha
   // If next month bill does not exist yet, generate it from house info
   if (!nextBill) {
     const r = (appState.rumah || []).find((h) => normalizeBlok(h.blokNo) === cleanBlok);
-    if (!r) return collectedBills;
+    if (!r) return null;
 
     const baseTargetTanpaSampah = (appState.targetIPL && appState.targetIPL.find((t) => t.kelompok === "IPL Tanpa Sampah")?.target) || 150000;
     const baseTargetDeveloper = (appState.targetIPL && appState.targetIPL.find((t) => t.kelompok === "IPL Developer")?.target) || 166000;
@@ -3997,6 +3997,16 @@ function applyOverpaymentToNextMonth(blokNo, currentMonth, currentYear, kelebiha
   }
   if (!Array.isArray(nextBill.rincianItems)) nextBill.rincianItems = [];
 
+  return { nextBill, nextMonthName, nextYear, cleanBlok };
+}
+
+function applyOverpaymentToNextMonth(blokNo, currentMonth, currentYear, kelebihan, collectedBills = []) {
+  if (!appState || !appState.tagihan || kelebihan <= 0) return collectedBills;
+
+  const ensured = ensureNextMonthBill(blokNo, currentMonth, currentYear);
+  if (!ensured) return collectedBills;
+  const { nextBill, nextMonthName, nextYear, cleanBlok } = ensured;
+
   // Remove any previous deduction item for this month to prevent duplicate notes
   nextBill.rincianItems = nextBill.rincianItems.filter((item) => !item.nama.includes("Potongan Lebih Bayar"));
 
@@ -4035,6 +4045,36 @@ function applyOverpaymentToNextMonth(blokNo, currentMonth, currentYear, kelebiha
     collectedBills.push(nextBill);
   }
   return collectedBills;
+}
+
+function applyUnderpaymentToNextMonth(blokNo, currentMonth, currentYear, kekurangan) {
+  if (!appState || !appState.tagihan || kekurangan <= 0) return [];
+
+  const ensured = ensureNextMonthBill(blokNo, currentMonth, currentYear);
+  if (!ensured) return [];
+  const { nextBill } = ensured;
+
+  const itemLabel = `Kekurangan Bayar (${currentMonth} ${currentYear})`;
+  // Hindari duplikasi jika bulan ini diverifikasi ulang: kurangi nominal lama dulu
+  const prevShortfall = nextBill.rincianItems
+    .filter((item) => item && item.nama === itemLabel)
+    .reduce((sum, item) => sum + (parseFloat(item.nominal) || 0), 0);
+  nextBill.rincianItems = nextBill.rincianItems.filter((item) => !item || item.nama !== itemLabel);
+
+  nextBill.nominal = Math.max(0, (parseFloat(nextBill.nominal) || 0) - prevShortfall) + kekurangan;
+  nextBill.rincianItems.push({
+    nama: itemLabel,
+    nominal: kekurangan,
+    isUnderpayment: true
+  });
+  nextBill.catatanKhusus = `Ditambah kurang bayar ${currentMonth} ${currentYear} Rp ${kekurangan.toLocaleString("id-ID")}`;
+
+  // Jika tagihan bulan berikutnya sebelumnya Lunas tapi sekarang kurang dari nominal baru, buka kembali agar kekurangannya tertagih
+  if (nextBill.status === "Lunas" && (parseFloat(nextBill.jumlahDibayar) || 0) < nextBill.nominal) {
+    nextBill.status = "Menunggu Pembayaran";
+  }
+
+  return [nextBill];
 }
 
 function parseRupiahInput(val) {
@@ -4167,7 +4207,7 @@ function onVerifNominalInput(val) {
     diffBox.style.background = "#fffbeb";
     diffBox.style.color = "#92400e";
     diffBox.style.border = "1px solid #fde68a";
-    diffBox.innerHTML = `<i class="ri-alert-line" style="font-weight:700;"></i> <strong>Kurang Bayar ${formatRp(diff)}</strong>: Tagihan akan diverifikasi dengan nominal masuk Kas sebesar ${formatRp(currentPaid)}.`;
+    diffBox.innerHTML = `<i class="ri-alert-line" style="font-weight:700;"></i> <strong>Kurang Bayar ${formatRp(diff)}</strong>: Nominal masuk Kas sebesar ${formatRp(currentPaid)}, dan kekurangan ${formatRp(diff)} otomatis ditambahkan ke tagihan bulan berikutnya.`;
   } else {
     diffBox.style.background = "#eff6ff";
     diffBox.style.color = "#1e40af";
@@ -4207,6 +4247,11 @@ async function submitVerifikasiTagihan() {
     affectedNextBills = applyOverpaymentToNextMonth(t.blokNo, t.bulan, t.tahun, kelebihan) || [];
     affectedNextBills.forEach((nb) => { if (nb && nb.id) markLocalTagihanUpdated(nb.id); });
     extraInfo = `\n\nKelebihan Rp ${kelebihan.toLocaleString("id-ID")} otomatis dialokasikan sebagai potongan tagihan bulan berikutnya!`;
+  } else if (actualPaid < t.nominal) {
+    const kekurangan = t.nominal - actualPaid;
+    affectedNextBills = applyUnderpaymentToNextMonth(t.blokNo, t.bulan, t.tahun, kekurangan) || [];
+    affectedNextBills.forEach((nb) => { if (nb && nb.id) markLocalTagihanUpdated(nb.id); });
+    extraInfo = `\n\nKekurangan Rp ${kekurangan.toLocaleString("id-ID")} otomatis ditambahkan ke tagihan bulan berikutnya!`;
   }
 
   getCalculatedKasBalance();
@@ -5497,6 +5542,31 @@ function revertOverpaymentFromNextMonth(blokNo, currentMonth, currentYear, keleb
   return [];
 }
 
+function revertUnderpaymentFromNextMonth(blokNo, currentMonth, currentYear) {
+  if (!appState || !appState.tagihan) return [];
+  const currentMonthIdx = MONTH_NAMES.indexOf(currentMonth);
+  if (currentMonthIdx === -1) return [];
+  const nextMonthIdx = (currentMonthIdx + 1) % 12;
+  const nextMonthName = MONTH_NAMES[nextMonthIdx];
+  const nextYear = (nextMonthIdx === 0) ? (parseInt(currentYear, 10) + 1).toString() : currentYear.toString();
+  const cleanBlok = normalizeBlok(blokNo);
+  const nextBill = appState.tagihan.find(
+    (nb) => normalizeBlok(nb.blokNo) === cleanBlok && nb.bulan === nextMonthName && (nb.tahun || "").toString() === nextYear
+  );
+  if (nextBill && Array.isArray(nextBill.rincianItems)) {
+    const label = `Kekurangan Bayar (${currentMonth} ${currentYear})`;
+    const removedAmt = nextBill.rincianItems
+      .filter((item) => item && item.nama === label)
+      .reduce((sum, item) => sum + (parseFloat(item.nominal) || 0), 0);
+    if (removedAmt > 0) {
+      nextBill.rincianItems = nextBill.rincianItems.filter((item) => !item || item.nama !== label);
+      nextBill.nominal = Math.max(0, (parseFloat(nextBill.nominal) || 0) - removedAmt);
+      return [nextBill];
+    }
+  }
+  return [];
+}
+
 async function resetTagihanMenungguPembayaran(id) {
   const isAdmin = currentUser && currentUser.role === "admin";
   if (!isAdmin) {
@@ -5511,11 +5581,14 @@ async function resetTagihanMenungguPembayaran(id) {
   }
 
   if (confirm(`Reset tagihan rumah ${t.blokNo} - ${t.pemilik} (${t.bulan || ""} ${t.tahun || ""}) kembali ke 'Menunggu Pembayaran' dan bersihkan bukti transfer?`)) {
-    // Revert overpayment from subsequent month if applicable
+    // Revert overpayment/underpayment from subsequent month if applicable
     let revertedBills = [];
-    if (parseFloat(t.jumlahDibayar) > parseFloat(t.nominal)) {
-      const kelebihan = parseFloat(t.jumlahDibayar) - parseFloat(t.nominal);
-      revertedBills = revertOverpaymentFromNextMonth(t.blokNo, t.bulan, t.tahun, kelebihan) || [];
+    const dibayarNum = parseFloat(t.jumlahDibayar) || 0;
+    const nominalNum = parseFloat(t.nominal) || 0;
+    if (dibayarNum > nominalNum) {
+      revertedBills = revertOverpaymentFromNextMonth(t.blokNo, t.bulan, t.tahun, dibayarNum - nominalNum) || [];
+    } else if (dibayarNum > 0 && dibayarNum < nominalNum) {
+      revertedBills = revertUnderpaymentFromNextMonth(t.blokNo, t.bulan, t.tahun) || [];
     }
 
     t.status = "Menunggu Pembayaran";
