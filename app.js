@@ -2552,6 +2552,102 @@ function setupEventListeners() {
 /* ==========================================================================
    1. DASHBOARD
    ========================================================================== */
+function renderDashboardAlokasiKas(currentMonthName, currentYear) {
+  if (!appState) return;
+  const titleEl = document.getElementById("dash-alokasi-title");
+  if (titleEl) titleEl.textContent = `Alokasi Kas & Kewajiban (${currentMonthName} ${currentYear})`;
+
+  const kasRiil = appState.ringkasanKas ? (parseFloat(appState.ringkasanKas.kasSaatIni) || 0) : 0;
+  const monthPgl = (appState.pengeluaran || []).filter((p) =>
+    matchesMonthAndYear(p.tanggal, currentMonthName, currentYear.toString())
+  );
+
+  // Kumpulkan pos kewajiban rutin bulanan (komponenIPL aktif yang bukan Auto Kas & bukan tambahan per unit developer)
+  const posList = [];
+  (appState.komponenIPL || []).forEach((k) => {
+    if (!k || k.aktif === false || k.isAutoKas) return;
+    if (k.dibayarOleh === "IPL Developer") return;
+    posList.push({ nama: k.nama, target: parseFloat(k.nominalTotal) || 0 });
+  });
+
+  // Tambahkan pos Sampah jika belum ada di komponenIPL
+  const hasSampahPos = posList.some((p) => p.nama.toLowerCase().includes("sampah"));
+  if (!hasSampahPos) {
+    const sampahHouses = (appState.rumah || []).filter((r) => r.kelompokIPL === "IPL + Sampah").length;
+    const sampahTarif = parseFloat(appState.biayaSampahDefault) || 25000;
+    if (sampahHouses > 0) {
+      posList.push({ nama: "Sampah", target: sampahHouses * sampahTarif });
+    }
+  }
+
+  let totalSisaKewajiban = 0;
+  const posItemsHtml = posList.map((pos) => {
+    const needle = pos.nama.toLowerCase().trim();
+    const terbayar = monthPgl
+      .filter((p) => {
+        const kat = String(p.kategori || "").toLowerCase();
+        const ket = String(p.keterangan || "").toLowerCase();
+        return kat.includes(needle) || ket.includes(needle) || (needle === "sampah" && (kat.includes("sampah") || ket.includes("sampah")));
+      })
+      .reduce((sum, p) => sum + (parseFloat(p.nominal) || 0), 0);
+
+    const sisa = Math.max(0, pos.target - terbayar);
+    totalSisaKewajiban += sisa;
+
+    let badgeHtml = `<span class="badge badge-warning" style="font-size: 0.7rem;">Belum Dibayar</span>`;
+    if (terbayar >= pos.target && pos.target > 0) {
+      badgeHtml = `<span class="badge badge-success" style="font-size: 0.7rem;">✓ Terbayar</span>`;
+    } else if (terbayar > 0) {
+      badgeHtml = `<span class="badge badge-info" style="font-size: 0.7rem;">Sebagian (Sisa ${formatRp(sisa)})</span>`;
+    }
+
+    return `
+      <div class="alokasi-pos-item">
+        <div class="alokasi-pos-left">
+          <span class="alokasi-pos-name">${pos.nama}</span>
+          <span class="alokasi-pos-sub">Anggaran: ${formatRp(pos.target)} • Keluar: ${formatRp(terbayar)}</span>
+        </div>
+        ${badgeHtml}
+      </div>
+    `;
+  }).join("");
+
+  const kasBersih = kasRiil - totalSisaKewajiban;
+  const piutangTunggakan = (appState.tagihan || [])
+    .filter((t) => t && t.status !== "Lunas")
+    .reduce((sum, t) => sum + Math.max(0, (parseFloat(t.nominal) || 0) - (parseFloat(t.jumlahDibayar) || 0)), 0);
+
+  const setText = (id, val) => { const el = document.getElementById(id); if (el) el.textContent = val; };
+  setText("dash-alokasi-kas-riil", formatRp(kasRiil));
+  setText("dash-alokasi-sisa-kewajiban", formatRp(totalSisaKewajiban));
+  setText("dash-alokasi-tunggakan-warga", formatRp(piutangTunggakan));
+
+  const bersihEl = document.getElementById("dash-alokasi-kas-bersih");
+  if (bersihEl) {
+    bersihEl.textContent = formatRp(kasBersih);
+    bersihEl.style.color = kasBersih < 0 ? "var(--danger)" : "var(--success)";
+  }
+
+  const badgeEl = document.getElementById("dash-alokasi-status-badge");
+  if (badgeEl) {
+    if (kasBersih < 0) {
+      badgeEl.className = "badge badge-danger";
+      badgeEl.textContent = "Kas Minus / Kurang";
+    } else if (totalSisaKewajiban === 0) {
+      badgeEl.className = "badge badge-success";
+      badgeEl.textContent = "Kewajiban Bln Ini Lunas";
+    } else {
+      badgeEl.className = "badge badge-success";
+      badgeEl.textContent = "Dana Aman";
+    }
+  }
+
+  const listEl = document.getElementById("dash-alokasi-pos-list");
+  if (listEl) {
+    listEl.innerHTML = posItemsHtml || `<div style="font-size: 0.8rem; color: var(--text-muted);">Belum ada komponen kewajiban aktif.</div>`;
+  }
+}
+
 function renderDashboard() {
   if (!appState) return;
   getCalculatedKasBalance();
@@ -2600,6 +2696,8 @@ function renderDashboard() {
     selisihEl.textContent = formatRp(selisih);
     selisihEl.style.color = selisih < 0 ? "var(--danger)" : "var(--success)";
   }
+
+  renderDashboardAlokasiKas(currentMonthName, currentYear);
 
   // Dashboard Recent Tagihan filtered to personal house for Warga role
   const recentTagihanTbody = document.getElementById("recent-tagihan-tbody");
@@ -3437,6 +3535,149 @@ function processGenerateTagihan() {
   showView("daftar-tagihan");
 }
 
+const _selectedTagihanIds = new Set();
+
+function updateTagihanBulkBar() {
+  const bar = document.getElementById("tagihan-bulk-bar");
+  const infoEl = document.getElementById("tagihan-bulk-info");
+  const chkAll = document.getElementById("chk-tagihan-all");
+  const isAdmin = currentUser && currentUser.role === "admin";
+
+  // Bersihkan ID yang sudah tidak valid atau sudah Lunas
+  if (appState && appState.tagihan) {
+    Array.from(_selectedTagihanIds).forEach((id) => {
+      const t = appState.tagihan.find((item) => item.id === id);
+      if (!t || t.status === "Lunas") _selectedTagihanIds.delete(id);
+    });
+  }
+
+  if (bar) {
+    if (isAdmin && _selectedTagihanIds.size > 0) {
+      let totalSelected = 0;
+      _selectedTagihanIds.forEach((id) => {
+        const t = (appState.tagihan || []).find((item) => item.id === id);
+        if (t) {
+          const paid = parseFloat(t.jumlahDibayar) || 0;
+          totalSelected += paid > 0 ? paid : (parseFloat(t.nominal) || 0);
+        }
+      });
+      bar.style.display = "flex";
+      if (infoEl) {
+        infoEl.textContent = `${_selectedTagihanIds.size} tagihan dipilih (Total: ${formatRp(totalSelected)})`;
+      }
+    } else {
+      bar.style.display = "none";
+    }
+  }
+
+  if (chkAll) {
+    const rowCheckboxes = Array.from(document.querySelectorAll(".chk-tagihan-row"));
+    chkAll.checked = rowCheckboxes.length > 0 && rowCheckboxes.every((cb) => cb.checked);
+  }
+}
+
+function onTagihanRowCheckboxChange(id, checked) {
+  if (checked) {
+    _selectedTagihanIds.add(id);
+  } else {
+    _selectedTagihanIds.delete(id);
+  }
+  updateTagihanBulkBar();
+}
+
+function toggleAllTagihanCheckboxes(checked) {
+  const rowCheckboxes = Array.from(document.querySelectorAll(".chk-tagihan-row"));
+  rowCheckboxes.forEach((cb) => {
+    cb.checked = checked;
+    if (checked) {
+      _selectedTagihanIds.add(cb.value);
+    } else {
+      _selectedTagihanIds.delete(cb.value);
+    }
+  });
+  updateTagihanBulkBar();
+}
+
+function clearTagihanBulkSelection() {
+  _selectedTagihanIds.clear();
+  document.querySelectorAll(".chk-tagihan-row").forEach((cb) => { cb.checked = false; });
+  updateTagihanBulkBar();
+}
+
+async function submitBulkVerifikasiTagihan() {
+  const isAdmin = currentUser && currentUser.role === "admin";
+  if (!isAdmin) {
+    alert("Hanya Admin yang berhak melakukan verifikasi massal.");
+    return;
+  }
+
+  const targets = Array.from(_selectedTagihanIds)
+    .map((id) => (appState.tagihan || []).find((t) => t.id === id))
+    .filter((t) => t && t.status !== "Lunas");
+
+  if (targets.length === 0) {
+    alert("Pilih minimal satu tagihan yang belum Lunas.");
+    return;
+  }
+
+  const todayFormatted = new Date().toLocaleDateString("id-ID");
+  let totalMasuk = 0;
+  targets.forEach((t) => {
+    const paid = parseFloat(t.jumlahDibayar) || 0;
+    totalMasuk += paid > 0 ? paid : (parseFloat(t.nominal) || 0);
+  });
+
+  if (!confirm(`Verifikasi LUNAS ${targets.length} tagihan terpilih (Total masuk Kas: ${formatRp(totalMasuk)})?`)) {
+    return;
+  }
+
+  const updatedBills = [];
+  const extraOverpaymentBills = [];
+
+  targets.forEach((t) => {
+    const nomBill = parseFloat(t.nominal) || 0;
+    const prevPaid = parseFloat(t.jumlahDibayar) || 0;
+    const actualPaid = prevPaid > 0 ? prevPaid : nomBill;
+
+    t.status = actualPaid < nomBill ? "Menunggak" : "Lunas";
+    t.jumlahDibayar = actualPaid;
+    if (!t.tglBayar || t.tglBayar === "-") t.tglBayar = todayFormatted;
+    if (!t.metode || t.metode === "-") t.metode = "Transfer";
+    markLocalTagihanUpdated(t.id);
+    updatedBills.push(t);
+
+    if (actualPaid > nomBill) {
+      const kelebihan = actualPaid - nomBill;
+      const nexts = applyOverpaymentToNextMonth(t.blokNo, t.bulan, t.tahun, kelebihan) || [];
+      nexts.forEach((nb) => {
+        if (nb && nb.id) {
+          markLocalTagihanUpdated(nb.id);
+          extraOverpaymentBills.push(nb);
+        }
+      });
+    }
+  });
+
+  getCalculatedKasBalance();
+  const blokSummary = targets.map((t) => t.blokNo).join(", ");
+  const logEntry = addAuditLog("Verifikasi Massal", `Verifikasi massal ${targets.length} tagihan (${blokSummary}) total ${formatRp(totalMasuk)}`);
+  saveState({ skipCloudSync: true });
+
+  const allToSync = [...updatedBills, ...extraOverpaymentBills];
+  showBootLoading("Memverifikasi massal...", `Menyimpan ${targets.length} tagihan ke Google Sheet`);
+  await syncVerifyTagihanFast(allToSync[0], allToSync.slice(1), logEntry, 12000);
+  hideBootLoading();
+
+  _selectedTagihanIds.clear();
+  renderDaftarTagihan();
+  renderDashboard();
+  renderKasArusKasTable();
+  renderMonitoringTunggakan();
+  updateAdminNotifications();
+
+  alert(`Berhasil memverifikasi ${targets.length} tagihan (${blokSummary}) sebesar ${formatRp(totalMasuk)} ke Kas!`);
+}
+
 function renderDaftarTagihan() {
   syncTagihanWithMasterRumah();
   autoUpdateMenunggakStatus();
@@ -3509,7 +3750,7 @@ function renderDaftarTagihan() {
   const tbody = document.getElementById("daftar-tagihan-tbody");
   if (tbody) {
     if (paginated.length === 0) {
-      tbody.innerHTML = `<tr><td colspan="8" style="text-align: center; color: var(--text-muted); padding: 1.5rem;">${isWarga ? `Belum ada tagihan untuk rumah ${currentUser.blokNo}.` : "Belum ada data tagihan."}</td></tr>`;
+      tbody.innerHTML = `<tr><td colspan="9" style="text-align: center; color: var(--text-muted); padding: 1.5rem;">${isWarga ? `Belum ada tagihan untuk rumah ${currentUser.blokNo}.` : "Belum ada data tagihan."}</td></tr>`;
     } else {
       tbody.innerHTML = paginated
         .map((t, idx) => {
@@ -3555,6 +3796,13 @@ function renderDaftarTagihan() {
 
           return `
             <tr>
+              <td class="role-admin-only" style="text-align: center;">
+                ${
+                  isAdmin && displayStatus !== "Lunas"
+                    ? `<input type="checkbox" class="chk-tagihan-row" value="${t.id}" ${_selectedTagihanIds.has(t.id) ? "checked" : ""} onchange="onTagihanRowCheckboxChange('${t.id}', this.checked)">`
+                    : ""
+                }
+              </td>
               <td>${globalIndex}</td>
               <td><strong>${t.blokNo}</strong></td>
               <td>${t.pemilik}</td>
@@ -3599,6 +3847,8 @@ function renderDaftarTagihan() {
     pagesHtml += `<button class="page-btn" onclick="changeTagihanPage(${currentTagihanPage + 1})" ${currentTagihanPage === totalPages ? "disabled" : ""}><i class="ri-arrow-right-s-line"></i></button>`;
     pageNav.innerHTML = pagesHtml;
   }
+
+  updateTagihanBulkBar();
 
   updateAdminNotifications();
 }
