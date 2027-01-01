@@ -3099,11 +3099,13 @@ function saveKomponen() {
 function deleteKomponen(id) {
   if (confirm("Apakah Anda yakin ingin menghapus komponen IPL ini?")) {
     appState.komponenIPL = appState.komponenIPL.filter((k) => k.id !== id);
-    saveState();
+    saveState({ skipCloudSync: true });
+    autoSyncToGoogleSheet(true, { adminAction: true, forceReplace: true, skipPreMerge: true });
     renderMasterKomponen();
     renderPerhitunganIPL();
     renderSimulasiInputs();
     runSimulasiIPL();
+    renderDashboard();
   }
 }
 
